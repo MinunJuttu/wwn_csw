@@ -267,7 +267,7 @@ window.WWN_WEAPON_REFERENCE = {
             hitBonus: "0",
             damage: "1d12",
             range: "300/30000",
-            specialShock: "ДВ, з, У. ПБ; Магазин 1",
+            specialShock: "ДВ, З, У. ПБ; Магазин 1",
         },
 
         {
