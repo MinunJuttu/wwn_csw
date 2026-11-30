@@ -17,6 +17,7 @@ import (
 	"github.com/MinunJuttu/wwn_csw/internal/character"
 	"github.com/MinunJuttu/wwn_csw/internal/config"
 	"github.com/MinunJuttu/wwn_csw/internal/database"
+	"github.com/MinunJuttu/wwn_csw/internal/dice"
 	"github.com/MinunJuttu/wwn_csw/internal/session"
 	"github.com/MinunJuttu/wwn_csw/internal/user"
 )
@@ -169,6 +170,9 @@ func main() {
 	)
 
 	adminPanel.Register(mux)
+	if err := dice.Register(mux, db, cfg.SecureCookies, auth.CheckPassword); err != nil {
+		log.Fatalf("dice init error: %v", err)
+	}
 
 	server := &http.Server{
 		Addr:              cfg.ServerAddress,
