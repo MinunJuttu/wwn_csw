@@ -1,1 +1,25 @@
-<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Долина — карта</title><link rel="stylesheet" href="/opentablemap/style.css"><header><b>Долина / Open Table</b><button data-mode="view">Просмотр</button><button data-mode="edit">Редактирование</button><button data-mode="exp">Экспедиция</button><button id="fit">Вся карта</button><span id="status"></span></header><main><div id="viewport"><svg id="map"><g id="world"><image id="background"/><g id="objects"/></g></svg><div id="tip" hidden></div></div><aside id="panel" hidden></aside></main><dialog id="dialog"><form id="form"><h2 id="title"></h2><div id="fields"></div><button type="submit">OK</button><button type="button" id="cancel">Отмена</button></form></dialog><script src="/opentablemap/app.js"></script></html>
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Долина — карта</title><link rel="stylesheet" href="/opentablemap/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand"><b>Долина</b><span>Open Table · карта мира</span></div>
+    <nav aria-label="Режим карты"><button data-mode="view" class="active" aria-pressed="true">Просмотр</button><button data-mode="edit" aria-pressed="false">Редактирование</button><button data-mode="exp" aria-pressed="false">Экспедиция</button><button data-mode="faction" aria-pressed="false">Фракции</button></nav>
+    <div class="header-right"><span id="status" role="status" data-tone="neutral">Загрузка…</span><span id="connection" data-tone="neutral" title="Состояние соединения">Подключение…</span></div>
+  </header>
+  <div class="workspace-bar" aria-label="Управление картой">
+    <div class="toolbar-group"><button id="undo" disabled title="Ctrl / Cmd + Z" aria-label="Отменить действие"><span aria-hidden="true">↶</span> Отменить</button><button id="redo" disabled title="Ctrl / Cmd + Shift + Z" aria-label="Вернуть действие"><span aria-hidden="true">↷</span> Вернуть</button></div>
+    <div class="toolbar-group zoom-group"><button id="zoom-out" aria-label="Уменьшить масштаб" title="Уменьшить">−</button><output id="zoom-value" aria-label="Масштаб">100%</output><button id="zoom-in" aria-label="Увеличить масштаб" title="Увеличить">+</button><button id="fit">Вся карта</button></div>
+    <div class="toolbar-group toolbar-end">
+      <details id="layers-menu" class="layers-menu"><summary>Слои <span id="layers-count">5/5</span></summary><div class="layers-popover"><h3>Видимость слоёв</h3><p class="muted">Только для этой вкладки. Данные не удаляются.</p><div id="layer-options"></div><button id="show-layers">Показать все</button></div></details>
+      <button id="panel-toggle" aria-controls="panel" aria-expanded="false" hidden>Показать панель</button>
+    </div>
+  </div>
+  <main id="workspace"><div id="viewport"><svg id="map" aria-label="Карта"><g id="world"><image id="background"/><g id="objects"/></g></svg><div id="tip" hidden></div><div id="map-notice" class="map-notice" hidden></div><div class="map-help">Alt + колесо: масштаб · Ctrl/⌘ + колесо: горизонтально · Shift + перетаскивание: панорама</div></div><div id="panel-resizer" role="separator" tabindex="0" aria-label="Ширина панели инструментов" aria-orientation="vertical" aria-valuemin="280" aria-valuemax="620" aria-valuenow="360" hidden></div><aside id="panel" aria-label="Инструменты карты" hidden></aside></main>
+  <dialog id="dialog"><form id="form"><h2 id="title"></h2><div id="fields"></div><footer><button type="button" id="cancel">Отмена</button><button type="submit" class="primary">Сохранить</button></footer></form></dialog>
+  <script src="/opentablemap/app.js"></script>
+</body>
+</html>
