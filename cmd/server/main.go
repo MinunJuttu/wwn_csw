@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/MinunJuttu/wwn_csw/internal/opentablemap"
 	"html/template"
 	"log"
 	"net/http"
@@ -170,6 +171,9 @@ func main() {
 	)
 
 	adminPanel.Register(mux)
+	if err := opentablemap.Register(mux, db); err != nil {
+		panic(err)
+	}
 	if err := dice.Register(mux, db, cfg.SecureCookies, auth.CheckPassword); err != nil {
 		log.Fatalf("dice init error: %v", err)
 	}
