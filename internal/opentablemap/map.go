@@ -23,6 +23,10 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 	if err != nil {
 		return err
 	}
+	images, err := newDungeonStore(db)
+	if err != nil {
+		return fmt.Errorf("dungeon images: %w", err)
+	}
 	root := os.Getenv("OPENTABLEMAP_ASSETS")
 	if root == "" {
 		root = "map_assets"
@@ -46,6 +50,10 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 			return
 		}
 		path := strings.TrimPrefix(r.URL.Path, base)
+		if path == "/api/dungeon-image" || strings.HasPrefix(path, "/api/dungeon-image/") {
+			images.serve(w, r, path)
+			return
+		}
 		if path == "/api/events" {
 			if r.Method != "GET" {
 				http.Error(w, "Method", 405)
@@ -106,12 +114,11 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 					http.Error(w, "Invalid state", 400)
 					return
 				}
-				res, e := db.Exec(`UPDATE opentablemap_state SET rev=rev+1,body=? WHERE id=1 AND rev=?`, string(v.Body), v.Rev)
+				n, e := images.updateState(db, v.Rev, v.Body)
 				if e != nil {
-					http.Error(w, "DB error", 500)
+					http.Error(w, "State save failed: "+e.Error(), 500)
 					return
 				}
-				n, _ := res.RowsAffected()
 				if n != 1 {
 					http.Error(w, "Conflict", 409)
 					return
