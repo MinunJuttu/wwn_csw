@@ -6,20 +6,40 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand"><b>Долина</b><span>Open Table · карта мира</span></div>
+    <div class="brand"><svg viewBox="-20 -20 40 40" aria-hidden="true">
+      <circle r="13" fill="none" stroke="#dcbb76"/>
+      <path fill="#ad854b" d="M-11-11L0-4 11-11 4 0 11 11 0 4-11 11-4 0Z"/>
+      <path fill="#eed498" d="M0-20L4-4 20 0 4 4 0 20-4 4-20 0-4-4Z"/>
+      <path fill="#ad854b" d="M0 0V-20L4-4ZM0 0H20L4 4ZM0 0V20L-4 4ZM0 0H-20L-4-4Z"/>
+    </svg><b>Долина</b></div>
     <nav aria-label="Режим карты"><button data-mode="view" class="active" aria-pressed="true">Просмотр</button><button data-mode="edit" aria-pressed="false">Редактирование</button><button data-mode="exp" aria-pressed="false">Экспедиция</button><button data-mode="faction" aria-pressed="false">Фракции</button><button data-mode="dungeon" aria-pressed="false">Подземелья</button></nav>
     <div class="header-right"><span id="status" role="status" data-tone="neutral">Загрузка…</span><span id="connection" data-tone="neutral" title="Состояние соединения">Подключение…</span></div>
   </header>
   <div class="workspace-bar" aria-label="Управление картой">
-    <div class="toolbar-group"><button id="undo" disabled title="Ctrl / Cmd + Z" aria-label="Отменить действие"><span aria-hidden="true">↶</span> Отменить</button><button id="redo" disabled title="Ctrl / Cmd + Shift + Z" aria-label="Вернуть действие"><span aria-hidden="true">↷</span> Вернуть</button></div>
-    <div class="toolbar-group zoom-group"><button id="zoom-out" aria-label="Уменьшить масштаб" title="Уменьшить">−</button><output id="zoom-value" aria-label="Масштаб">100%</output><button id="zoom-in" aria-label="Увеличить масштаб" title="Увеличить">+</button><button id="fit">Вся карта</button></div>
+    <div id="finder">
+      <input id="query" type="search" placeholder="Поиск по названию" aria-label="Поиск по названию" autocomplete="off">
+      <div id="results" hidden></div>
+    </div>
+    <div id="context" class="toolbar-group"></div>
+    <div id="changes" class="toolbar-group"><button id="undo" disabled title="Ctrl / Cmd + Z" aria-label="Отменить действие"><span aria-hidden="true">↶</span> Отменить</button><button id="redo" disabled title="Ctrl / Cmd + Shift + Z" aria-label="Вернуть действие"><span aria-hidden="true">↷</span> Вернуть</button></div>
+
     <div class="toolbar-group toolbar-end">
-      <details id="layers-menu" class="layers-menu"><summary>Слои <span id="layers-count">5/5</span></summary><div class="layers-popover"><h3>Видимость слоёв</h3><p class="muted">Только для этой вкладки. Данные не удаляются.</p><div id="layer-options"></div><button id="show-layers">Показать все</button></div></details>
+      <div id="actions" class="toolbar-group"></div>
+      <details id="layers-menu" class="layers-menu"><summary>Слои <span id="layers-count">5/5</span></summary><div class="layers-popover"><h3>Видимость слоёв</h3><p class="muted">Только для этой вкладки. Данные не удаляются.</p><div id="layer-options"></div><div id="board-layers" hidden></div><button id="show-layers">Показать все</button></div></details>
+      <button id="inspector-toggle" aria-controls="inspector" hidden>Свойства</button>
       <button id="panel-toggle" aria-controls="panel" aria-expanded="false" hidden>Показать панель</button>
+      <button id="fullscreen" aria-label="На весь экран" title="На весь экран"></button>
     </div>
   </div>
-  <main id="workspace"><div id="viewport"><svg id="map" aria-label="Карта"><g id="world"><image id="background"/><g id="objects"/></g></svg><div id="tip" hidden></div><div id="map-notice" class="map-notice" hidden></div><div class="map-help">Alt + колесо: масштаб · Ctrl/⌘ + колесо: горизонтально · Shift + перетаскивание: панорама · Alt + перетаскивание: копия</div></div><div id="panel-resizer" role="separator" tabindex="0" aria-label="Ширина панели инструментов" aria-orientation="vertical" aria-valuemin="280" aria-valuemax="620" aria-valuenow="360" hidden></div><aside id="panel" aria-label="Инструменты карты" hidden></aside></main>
+  <main id="workspace"><div id="viewport"><canvas id="floor" hidden aria-hidden="true"></canvas><svg id="map" aria-label="Карта"><g id="world"><image id="background"/><g id="objects"/></g></svg><div id="tip" hidden></div><div id="map-notice" class="map-notice" hidden></div><div class="toolbar-group zoom-group"><button id="zoom-out" aria-label="Уменьшить масштаб" title="Уменьшить">−</button><output id="zoom-value" aria-label="Масштаб">100%</output><button id="zoom-in" aria-label="Увеличить масштаб" title="Увеличить">+</button><button id="fit">Вся карта</button></div><div id="empty-board" hidden></div></div><div id="panel-resizer" role="separator" tabindex="0" aria-label="Ширина панели инструментов" aria-orientation="vertical" aria-valuemin="220" aria-valuemax="620" aria-valuenow="360" hidden></div><aside id="panel" aria-label="Инструменты карты" hidden></aside><div id="right-grip" role="separator" tabindex="0" aria-label="Ширина свойств" aria-orientation="vertical" aria-valuemin="250" aria-valuemax="620" aria-valuenow="310" hidden></div><aside id="inspector" aria-label="Свойства" hidden></aside></main>
+  <div class="map-help">Alt + колесо: масштаб · Ctrl/⌘ + колесо: горизонтально · Shift + перетаскивание: панорама · Alt + перетаскивание: копия</div>
   <dialog id="dialog"><form id="form"><h2 id="title"></h2><div id="fields"></div><footer><button type="button" id="cancel">Отмена</button><button type="submit" class="primary">Сохранить</button></footer></form></dialog>
+  <script src="/opentablemap/construction.js"></script>
+  <script src="/opentablemap/dungeon_editor.js"></script>
+  <script src="/opentablemap/workspace.js"></script>
+  <script src="/opentablemap/templates.js"></script>
+  <script src="/opentablemap/game.js"></script>
+  <script src="/opentablemap/rooms.js"></script>
   <script src="/opentablemap/app.js"></script>
 </body>
 </html>

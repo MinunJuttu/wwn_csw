@@ -2,90 +2,39 @@ package opentablemap
 
 import (
 	"bytes"
-	"context"
 	"crypto/sha256"
 	"database/sql"
-	"database/sql/driver"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/png"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	_ "modernc.org/sqlite"
 )
 
-// SQL test double: exercises filesystem and HTTP handlers, not SQLite itself.
-type imageDriver struct {
-	data   map[string][]driver.Value
-	body   string
-	rev    int64
-	legacy bool
-	fail   bool
-}
-type imageConn struct{ d *imageDriver }
-type imageRows struct {
-	cols []string
-	row  []driver.Value
-}
-
-func (d *imageDriver) Open(string) (driver.Conn, error)  { return &imageConn{d}, nil }
-func (c *imageConn) Prepare(string) (driver.Stmt, error) { return nil, driver.ErrSkip }
-func (c *imageConn) Close() error                        { return nil }
-func (c *imageConn) Begin() (driver.Tx, error)           { return nil, driver.ErrSkip }
-func (c *imageConn) ExecContext(_ context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
-	switch {
-	case strings.HasPrefix(q, "UPDATE opentablemap_state"):
-		if c.d.fail {
-			return nil, io.ErrUnexpectedEOF
-		}
-		if args[1].Value.(int64) != c.d.rev {
-			return driver.RowsAffected(0), nil
-		}
-		c.d.body = args[0].Value.(string)
-		c.d.rev++
-	case strings.HasPrefix(q, "DROP TABLE opentablemap_images"):
-		c.d.legacy = false
-		c.d.data = nil
+func testDB(t *testing.T) *sql.DB {
+	t.Helper()
+	db, e := sql.Open("sqlite", filepath.Join(t.TempDir(), "map.db"))
+	if e != nil {
+		t.Fatal(e)
 	}
-	return driver.RowsAffected(1), nil
+	db.SetMaxOpenConns(1)
+	t.Cleanup(func() { db.Close() })
+	return db
 }
-func (c *imageConn) QueryContext(_ context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
-	switch {
-	case strings.HasPrefix(q, "SELECT body FROM"):
-		return &imageRows{[]string{"body"}, []driver.Value{c.d.body}}, nil
-	case strings.HasPrefix(q, "SELECT rev,body"):
-		return &imageRows{[]string{"rev", "body"}, []driver.Value{c.d.rev, c.d.body}}, nil
-	case strings.HasPrefix(q, "SELECT count(*)"):
-		var n int64
-		if c.d.legacy {
-			n = 1
-		}
-		return &imageRows{[]string{"count"}, []driver.Value{n}}, nil
-	case strings.HasPrefix(q, "SELECT mime,data"):
-		return &imageRows{[]string{"mime", "data"}, c.d.data[args[0].Value.(string)]}, nil
+func mustExec(t *testing.T, db *sql.DB, q string, args ...any) {
+	t.Helper()
+	if _, err := db.Exec(q, args...); err != nil {
+		t.Fatal(err)
 	}
-	return nil, io.ErrUnexpectedEOF
 }
-func (r *imageRows) Columns() []string { return r.cols }
-func (r *imageRows) Close() error      { return nil }
-func (r *imageRows) Next(dest []driver.Value) error {
-	if r.row == nil {
-		return io.EOF
-	}
-	copy(dest, r.row)
-	r.row = nil
-	return nil
-}
-
-type imageConnector struct{ d *imageDriver }
-
-func (c imageConnector) Connect(context.Context) (driver.Conn, error) { return c.d.Open("") }
-func (c imageConnector) Driver() driver.Driver                        { return c.d }
 func pngData(t *testing.T, w, h int) []byte {
 	t.Helper()
 	var buf bytes.Buffer
@@ -96,8 +45,8 @@ func pngData(t *testing.T, w, h int) []byte {
 }
 func stateWith(keys ...string) string {
 	d := []map[string]string{}
-	for _, k := range keys {
-		d = append(d, map[string]string{"image": k})
+	for i, k := range keys {
+		d = append(d, map[string]string{"image": k, "name": "test", "id": fmt.Sprint(i)})
 	}
 	b, _ := json.Marshal(map[string]any{"dungeons": d})
 	return string(b)
@@ -106,9 +55,7 @@ func TestDungeonImages(t *testing.T) {
 	t.Setenv("OPENTABLEMAP_PASSWORD", "test-pass")
 	dir := t.TempDir()
 	t.Setenv("OPENTABLEMAP_DUNGEON_DIR", dir)
-	store := &imageDriver{body: stateWith()}
-	db := sql.OpenDB(imageConnector{store})
-	defer db.Close()
+	db := testDB(t)
 	mux := http.NewServeMux()
 	if e := Register(mux, db); e != nil {
 		t.Fatal(e)
@@ -121,7 +68,7 @@ func TestDungeonImages(t *testing.T) {
 		}
 		if write {
 			r.Header.Set("X-Map-Write", "1")
-			if method == "PUT" {
+			if method == "PUT" || method == "PATCH" {
 				r.Header.Set("Content-Type", "application/json")
 			} else {
 				r.Header.Set("Content-Type", "application/octet-stream")
@@ -174,34 +121,55 @@ func TestDungeonImages(t *testing.T) {
 	if !bytes.Equal(w.Body.Bytes(), a) || w.Header().Get("Content-Type") != "image/png" {
 		t.Fatal("image contents")
 	}
-	put := func(rev int64, keys ...string) *httptest.ResponseRecorder {
-		v, _ := json.Marshal(map[string]any{"rev": rev, "body": json.RawMessage(stateWith(keys...))})
-		return call("PUT", "/opentablemap/api/state", v, true, true)
+	put := func(id string, rev int, key string) *httptest.ResponseRecorder {
+		v, _ := json.Marshal(dungeonPatch{rev, []dungeonChange{{Kind: "meta", ID: id, Body: document{"id": id, "name": "test", "image": key}}}})
+		return call("PATCH", "/opentablemap/api/dungeons?id="+id, v, true, true)
 	}
-	assertCode(put(0, ka, ka), 200)
-	assertCode(put(0, kb), 409)
+	assertCode(put("a", 0, ka), 200)
+	assertCode(put("b", 0, ka), 200)
+	assertCode(put("a", 0, kb), 409)
 	assertCode(call("GET", ep+"/"+ka, nil, true, false), 200)
-	store.fail = true
-	assertCode(put(1, kb), 500)
-	store.fail = false
+	mustExec(t, db, "CREATE TRIGGER broken BEFORE UPDATE ON otm_dungeons BEGIN SELECT RAISE(ABORT,'failure'); END")
+	assertCode(put("a", 1, kb), 500)
+	mustExec(t, db, "DROP TRIGGER broken")
 	assertCode(call("GET", ep+"/"+ka, nil, true, false), 200)
-	assertCode(put(1, ka, kb), 200)
-	assertCode(call("GET", ep+"/"+ka, nil, true, false), 200) // still shared
-	assertCode(put(2, kb, kb), 200)
+	assertCode(put("a", 1, kb), 200)
+	assertCode(call("GET", ep+"/"+ka, nil, true, false), 200)
+	assertCode(put("b", 1, kb), 200)
 	assertCode(call("GET", ep+"/"+ka, nil, true, false), 404)
 	assertCode(call("GET", ep+"/"+kb, nil, true, false), 200)
-	assertCode(put(3, ka), 500)
-	if store.rev != 3 {
-		t.Fatal("missing file saved")
+	assertCode(put("a", 2, ka), 400)
+	if d, e := loadDungeon(db, "a"); e != nil || d["rev"] != 2 {
+		t.Fatal(d, e)
 	}
 	// An uncommitted upload is removed when the service restarts.
 	orphan := upload(pngData(t, 5, 5))
 	if _, e := newDungeonStore(db); e != nil {
 		t.Fatal(e)
 	}
+	assertCode(call("GET", ep+"/"+kb, nil, true, false), 200)
 	if _, e := os.Stat(filepath.Join(dir, orphan+".png")); !os.IsNotExist(e) {
 		t.Fatal("orphan", e)
 	}
+	const del = "/opentablemap/api/dungeons?id=a&rev="
+	assertCode(call("DELETE", del+"2", nil, false, true), 401)
+	assertCode(call("DELETE", del+"2", nil, true, false), 403)
+	assertCode(call("DELETE", del, nil, true, true), 400)
+	assertCode(call("DELETE", del+"1", nil, true, true), 409)
+	mustExec(t, db, "INSERT INTO otm_descriptions VALUES('a','note','description')")
+	mustExec(t, db, "CREATE TRIGGER broken BEFORE DELETE ON otm_parts BEGIN SELECT RAISE(ABORT,'failure'); END")
+	assertCode(call("DELETE", del+"2", nil, true, true), 500)
+	mustExec(t, db, "DROP TRIGGER broken")
+	assertCode(call("GET", ep+"/"+kb, nil, true, false), 200)
+	assertCode(call("DELETE", del+"2", nil, true, true), 204)
+	assertCode(call("GET", "/opentablemap/api/dungeons?id=a", nil, true, false), 404)
+	assertCode(call("GET", ep+"/"+kb, nil, true, false), 200)
+	var left int
+	if err := db.QueryRow("SELECT (SELECT count(*) FROM otm_parts WHERE dungeon='a')+(SELECT count(*) FROM otm_descriptions WHERE dungeon='a')").Scan(&left); err != nil || left != 0 {
+		t.Fatal(left, err)
+	}
+	assertCode(call("DELETE", "/opentablemap/api/dungeons?id=b&rev=2", nil, true, true), 204)
+	assertCode(call("GET", ep+"/"+kb, nil, true, false), 404)
 }
 func TestLegacyMigration(t *testing.T) {
 	dir := t.TempDir()
@@ -210,18 +178,23 @@ func TestLegacyMigration(t *testing.T) {
 	sum := sha256.Sum256(data)
 	key := hex.EncodeToString(sum[:])
 	missing := strings.Repeat("a", 64)
-	store := &imageDriver{body: stateWith(key, missing), legacy: true, data: map[string][]driver.Value{key: {"image/png", data}}}
-	db := sql.OpenDB(imageConnector{store})
-	defer db.Close()
-	if _, e := newDungeonStore(db); e == nil || !store.legacy {
-		t.Fatal("missing legacy image must abort before deleting table")
+	db := testDB(t)
+	mustExec(t, db, "CREATE TABLE opentablemap_state(id INTEGER PRIMARY KEY, rev INTEGER, body TEXT); CREATE TABLE opentablemap_images(id TEXT,mime TEXT,data BLOB)")
+	mustExec(t, db, "INSERT INTO opentablemap_state VALUES(1,0,?)", stateWith(key, missing))
+	mustExec(t, db, "INSERT INTO opentablemap_images VALUES(?,'image/png',?)", key, data)
+	if _, e := newDungeonStore(db); e == nil {
+		t.Fatal("missing image")
 	}
-	store.body = stateWith(key)
+	var n int
+	if e := db.QueryRow("SELECT count(*) FROM opentablemap_images").Scan(&n); e != nil || n != 1 {
+		t.Fatal("legacy table lost")
+	}
+	mustExec(t, db, "UPDATE opentablemap_state SET body=?", stateWith(key))
 	if _, e := newDungeonStore(db); e != nil {
 		t.Fatal(e)
 	}
-	if store.legacy {
-		t.Fatal("legacy table not removed")
+	if e := db.QueryRow("SELECT count(*) FROM opentablemap_images").Scan(&n); e == nil {
+		t.Fatal("legacy table retained")
 	}
 	got, e := os.ReadFile(filepath.Join(dir, key+".png"))
 	if e != nil || !bytes.Equal(got, data) {
@@ -229,5 +202,168 @@ func TestLegacyMigration(t *testing.T) {
 	}
 	if _, e = newDungeonStore(db); e != nil {
 		t.Fatal("restart", e)
+	}
+}
+
+func TestDungeonRoundTrip(t *testing.T) {
+	db := testDB(t)
+	dir := t.TempDir()
+	t.Setenv("OPENTABLEMAP_DUNGEON_DIR", dir)
+	t.Setenv("OPENTABLEMAP_PASSWORD", "test-pass")
+	data := pngData(t, 40, 30)
+	key := fmt.Sprintf("%x", sha256.Sum256(data))
+	if err := os.WriteFile(filepath.Join(dir, key+".png"), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	old := fmt.Sprintf(`{"objects":[{"id":"world"}],"dungeons":[{"id":"d","name":"Склеп","image":"%s","width":40,"height":30,"description":"Подземелье","objects":[{"kind":"hex","id":"h","x":2.5,"y":3,"w":8,"h":10,"type":"room"},{"kind":"icon","id":"i","note":{"name":"Страж","description":"Ключ"}}],"types":[{"id":"room","name":"Зал","description":"Текст"}]}]}`, key)
+	mustExec(t, db, "CREATE TABLE opentablemap_state(id INTEGER PRIMARY KEY, rev INTEGER, body TEXT)")
+	mustExec(t, db, "INSERT INTO opentablemap_state VALUES(1,7,?)", old)
+	mux := http.NewServeMux()
+	if err := Register(mux, db); err != nil {
+		t.Fatal(err)
+	}
+	call := func(method, path, payload string, code int) string {
+		t.Helper()
+		r := httptest.NewRequest(method, "/opentablemap/api/"+path, strings.NewReader(payload))
+		r.SetBasicAuth("test", "test-pass")
+		r.Header.Set("X-Map-Write", "1")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != code {
+			t.Fatalf("%s %d: %s", path, w.Code, w.Body.String())
+		}
+		return w.Body.String()
+	}
+	world := call("GET", "state", "", 200)
+	if strings.Contains(world, "dungeons") || !strings.Contains(world, `"id":"world"`) {
+		t.Fatal(world)
+	}
+	call("PUT", "state", `{"rev":8,"body":{"dungeons":[]}}`, 409)
+	if list := call("GET", "dungeons", "", 200); strings.TrimSpace(list) != `[{"id":"d","name":"Склеп"}]` {
+		t.Fatal(list)
+	}
+	const path = "dungeons?id=d"
+	read := func() document {
+		t.Helper()
+		raw := call("GET", path, "", 200)
+		if strings.Contains(raw, "Ключ") || strings.Contains(raw, "Текст") || strings.Contains(raw, "Подземелье") {
+			t.Fatal(raw)
+		}
+		var v struct{ Body document }
+		if e := json.Unmarshal([]byte(raw), &v); e != nil {
+			t.Fatal(e)
+		}
+		return v.Body
+	}
+	check := func(d document, expected float64) {
+		t.Helper()
+		objs := d["objects"].([]any)
+		h := objs[0].(map[string]any)
+		if d["width"] != 40.0 || d["height"] != 30.0 || h["x"] != expected || h["type"] != "room" || h["kind"] != "hex" {
+			t.Fatal(d)
+		}
+		note := objs[1].(map[string]any)["note"].(map[string]any)
+		room := d["types"].([]any)[0].(map[string]any)
+		for want, owner := range map[string]document{"Ключ": note, "Текст": room, "Подземелье": d} {
+			ref := owner["description"].(map[string]any)["ref"].(string)
+			if got := call("GET", path+"&ref="+ref, "", 200); strings.TrimSpace(got) != `"`+want+`"` {
+				t.Fatal(got)
+			}
+			call("GET", "dungeons?id=other&ref="+ref, "", 404)
+		}
+	}
+	check(read(), 2.5)
+	patch := `{"rev":1,"changes":[{"kind":"objects","id":"h","body":{"kind":"hex","id":"h","x":4,"y":3,"w":8,"h":10,"type":"room"}},{"kind":"geometry","id":"tile","body":{"id":"tile","cells":[0,1]}}]}`
+	call("PATCH", path, strings.Replace(patch, "geometry", "unknown", 1), 400)
+	check(read(), 2.5)
+	call("PATCH", path, patch, 200)
+	call("PATCH", path, patch, 409)
+	if _, err := newDungeonStore(db); err != nil {
+		t.Fatal(err)
+	}
+	d := read()
+	check(d, 4)
+	if len(d["geometry"].([]any)) != 1 || call("GET", "state", "", 200) != world {
+		t.Fatal("state isolation")
+	}
+	if v := call("GET", "revisions?id=d", "", 200); !strings.Contains(v, `"rev":2`) {
+		t.Fatal(v)
+	}
+
+	const roomPatch = `{"rev":2,"changes":[{"kind":"rooms","id":"chapel","body":{"id":"chapel","number":7,"name":"Часовня","summary":"Фрески","rows":[[1,2,4],[2,2,3]],"description":{"ref":"details"}},"text":"Текст"}]}`
+	call("PATCH", path, strings.Replace(roomPatch, "[1,2,4]", "[1,4,2]", 1), 400)
+	call("PATCH", path, roomPatch, 200)
+	call("PATCH", path, roomPatch, 409)
+	call("PATCH", path, `{"rev":3,"changes":[{"kind":"geometry","id":"tile","body":null}]}`, 200)
+	saved := read()
+	check(saved, 4)
+	room := saved["rooms"].([]any)[0].(map[string]any)
+	if room["id"] != "chapel" || room["number"] != 7.0 || room["summary"] != "Фрески" || len(room["rows"].([]any)) != 2 {
+		t.Fatal(room)
+	}
+	if got := call("GET", path+"&ref=details", "", 200); strings.TrimSpace(got) != `"Текст"` {
+		t.Fatal(got)
+	}
+	call("PATCH", path, `{"rev":4,"changes":[{"kind":"rooms","id":"chapel","body":null}]}`, 200)
+	if len(read()["rooms"].([]any)) != 0 {
+		t.Fatal("room not removed")
+	}
+}
+
+func TestDungeonMigrationRollback(t *testing.T) {
+	db := testDB(t)
+	mustExec(t, db, "CREATE TABLE opentablemap_state(id INTEGER PRIMARY KEY, rev INTEGER, body TEXT)")
+	raw := []byte(`{"dungeons":[{"id":"a","image":"one","name":"A"},{"id":"b","image":"two","name":"B","objects":[{"id":"same"},{"id":"same"}]}]}`)
+	mustExec(t, db, "INSERT INTO opentablemap_state VALUES(1,7,?)", string(raw))
+	if err := migrateDungeons(db, raw); err == nil {
+		t.Fatal("duplicate id accepted")
+	}
+	var body string
+	if err := db.QueryRow("SELECT body FROM opentablemap_state WHERE rev=7").Scan(&body); err != nil || body != string(raw) {
+		t.Fatal("world changed on failure", err)
+	}
+	var tables int
+	if err := db.QueryRow("SELECT count(*) FROM sqlite_master WHERE name='otm_dungeons'").Scan(&tables); err != nil || tables != 0 {
+		t.Fatal("partial migration", err)
+	}
+}
+
+func TestBlankBoard(t *testing.T) {
+	db := testDB(t)
+	t.Setenv("OPENTABLEMAP_DUNGEON_DIR", t.TempDir())
+	t.Setenv("OPENTABLEMAP_PASSWORD", "test-pass")
+	mux := http.NewServeMux()
+	if e := Register(mux, db); e != nil {
+		t.Fatal(e)
+	}
+	patch := func(data string, want int) {
+		t.Helper()
+		r := httptest.NewRequest("PATCH", "/opentablemap/api/dungeons?id=board", strings.NewReader(data))
+		r.SetBasicAuth("test", "test-pass")
+		r.Header.Set("X-Map-Write", "1")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("got %d %s", w.Code, w.Body.String())
+		}
+	}
+	create := `{"rev":0,"changes":[{"kind":"meta","id":"board","body":{"id":"board","name":"Зал","image":"","width":3000,"height":2000,"grid":{"step":50,"x":7}}}]}`
+	patch(strings.Replace(create, "3000", "0", 1), 400)
+	patch(create, 200)
+	patch(`{"rev":1,"changes":[{"kind":"objects","id":"o","body":{"id":"o","kind":"stroke","points":[[12,8],[21,31]]}}]}`, 200)
+	if _, e := newDungeonStore(db); e != nil {
+		t.Fatal(e)
+	}
+	d, e := loadDungeon(db, "board")
+	if e != nil {
+		t.Fatal(e)
+	}
+	b, _ := json.Marshal(d)
+	for _, part := range []string{`"step":50`, `"x":7`, `"rev":2`, `"points":[[12,8],[21,31]]`} {
+		if !bytes.Contains(b, []byte(part)) {
+			t.Fatal(string(b))
+		}
 	}
 }

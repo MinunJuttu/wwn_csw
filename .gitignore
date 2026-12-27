@@ -58,3 +58,12 @@ go.work.sum
 
 /wwn-server
 /wwn-server.new
+
+# Local AI agent files
+/AGENTS.md
+/RTK.md
+/skills-lock.json
+/.agents/skills/
+
+# Local project plan
+/DUNGEON_PLAN.md

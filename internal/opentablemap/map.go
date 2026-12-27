@@ -7,15 +7,13 @@ import (
 	"embed"
 	"encoding/json"
 	"fmt"
-	"io/fs"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strings"
 	"time"
 )
 
-//go:embed index.html app.js style.css
+//go:embed index.html app.js templates.js game.js rooms.js dungeon_editor.js construction.js workspace.js style.css
 var assets embed.FS
 
 func Register(mux *http.ServeMux, db *sql.DB) error {
@@ -54,9 +52,28 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 			images.serve(w, r, path)
 			return
 		}
-		if path == "/api/events" {
+		if path == "/api/templates" {
+			serveTemplates(db, w, r)
+			return
+		}
+		if path == "/api/dungeons" {
+			images.serveDungeon(db, w, r)
+			return
+		}
+		if path == "/api/events" || path == "/api/revisions" {
 			if r.Method != "GET" {
 				http.Error(w, "Method", 405)
+				return
+			}
+			id := r.URL.Query().Get("id")
+			if path == "/api/revisions" {
+				data, err := revisions(r.Context(), db, id)
+				if err != nil {
+					http.Error(w, "DB error", 500)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				fmt.Fprint(w, data)
 				return
 			}
 			f, ok := w.(http.Flusher)
@@ -68,11 +85,17 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 			w.Header().Set("X-Accel-Buffering", "no")
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
-			last := -1
+			last := ""
+			controller := http.NewResponseController(w)
 			for {
-				var rev int
-				if db.QueryRowContext(r.Context(), `SELECT rev FROM opentablemap_state WHERE id=1`).Scan(&rev) == nil && rev != last {
-					if _, err := fmt.Fprintf(w, "data: %d\n\n", rev); err != nil {
+				rev, err := revisions(r.Context(), db, id)
+				if err != nil {
+					return
+				}
+				// Keep the write timeout per event rather than per SSE session.
+				_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
+				if rev != last {
+					if _, err := fmt.Fprintf(w, "data: %s\n\n", rev); err != nil {
 						return
 					}
 					f.Flush()
@@ -134,52 +157,24 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 			return
 		}
 		if path == "/api/assets" {
-			out := map[string][]string{"icons": {}, "fonts": {}}
-			for _, kind := range []string{"icons", "fonts"} {
-				dir := filepath.Join(root, kind)
-				filepath.WalkDir(dir, func(p string, d fs.DirEntry, e error) error {
-					if e != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
-						return nil
-					}
-					ext := strings.ToLower(filepath.Ext(p))
-					if kind == "icons" && ext == ".svg" || kind == "fonts" && (ext == ".woff2" || ext == ".ttf" || ext == ".otf") {
-						rel, _ := filepath.Rel(root, p)
-						out[kind] = append(out[kind], filepath.ToSlash(rel))
-					}
-					return nil
-				})
-			}
 			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(out)
+			json.NewEncoder(w).Encode(assetCatalog(root))
 			return
 		}
 		if strings.HasPrefix(path, "/assets/") {
-			rel := strings.TrimPrefix(path, "/assets/")
-			if !fs.ValidPath(rel) {
-				http.NotFound(w, r)
-				return
-			}
-			ext := strings.ToLower(filepath.Ext(rel))
-			if rel != "map.png" && !(strings.HasPrefix(rel, "icons/") && ext == ".svg") && !(strings.HasPrefix(rel, "fonts/") && (ext == ".woff2" || ext == ".ttf" || ext == ".otf")) {
-				http.NotFound(w, r)
-				return
-			}
-			if ext == ".svg" {
-				w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; sandbox")
-			}
-			http.ServeFile(w, r, filepath.Join(root, filepath.FromSlash(rel)))
+			serveAsset(w, r, root, strings.TrimPrefix(path, "/assets/"))
 			return
 		}
 		name := strings.TrimPrefix(path, "/")
 		if name == "" {
 			name = "index.html"
 		}
-		if name != "index.html" && name != "app.js" && name != "style.css" {
+		if name != "index.html" && name != "app.js" && name != "templates.js" && name != "game.js" && name != "rooms.js" && name != "dungeon_editor.js" && name != "construction.js" && name != "workspace.js" && name != "style.css" {
 			http.NotFound(w, r)
 			return
 		}
 		data, _ := assets.ReadFile(name)
-		types := map[string]string{"index.html": "text/html; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
+		types := map[string]string{"index.html": "text/html; charset=utf-8", "templates.js": "text/javascript; charset=utf-8", "game.js": "text/javascript; charset=utf-8", "rooms.js": "text/javascript; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "dungeon_editor.js": "text/javascript; charset=utf-8", "construction.js": "text/javascript; charset=utf-8", "workspace.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
 		w.Header().Set("Content-Type", types[name])
 		w.Write(data)
 	})

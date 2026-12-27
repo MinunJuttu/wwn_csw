@@ -29,8 +29,7 @@ type dungeonStore struct {
 	upload chan struct{}
 }
 
-// State continues to use the original 64-character image identifier, so no
-// coordinate changes or JSON migration are necessary.
+// Read legacy references before moving dungeons out of world state.
 func imageRefs(body []byte) (map[string]bool, error) {
 	var v struct {
 		Dungeons []struct {
@@ -101,6 +100,9 @@ func newDungeonStore(db *sql.DB) (*dungeonStore, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err = dungeonRefs(db, refs); err != nil {
+		return nil, err
+	}
 	var legacy int
 	if err = db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name='opentablemap_images'`).Scan(&legacy); err != nil {
 		return nil, err
@@ -132,6 +134,9 @@ func newDungeonStore(db *sql.DB) (*dungeonStore, error) {
 		if e = s.writeLegacy(key, format, data); e != nil {
 			return nil, e
 		}
+	}
+	if err = migrateDungeons(db, body); err != nil {
+		return nil, err
 	}
 	if legacy != 0 {
 		if err = syncDirectory(dir); err != nil {
@@ -184,50 +189,19 @@ func (s *dungeonStore) writeLegacy(key, format string, data []byte) error {
 func (s *dungeonStore) updateState(db *sql.DB, rev int, body []byte) (int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var old []byte
-	var current int
-	if e := db.QueryRow(`SELECT rev,body FROM opentablemap_state WHERE id=1`).Scan(&current, &old); e != nil {
-		return 0, e
+	var state map[string]json.RawMessage
+	if err := json.Unmarshal(body, &state); err != nil {
+		return 0, err
 	}
-	if current != rev {
+	// Clients from before the migration must reload before writing.
+	if _, ok := state["dungeons"]; ok {
 		return 0, nil
 	}
-	before, e := imageRefs(old)
-	if e != nil {
-		return 0, e
+	res, err := db.Exec("UPDATE opentablemap_state SET rev=rev+1,body=? WHERE id=1", string(body), rev)
+	if err != nil {
+		return 0, err
 	}
-	after, e := imageRefs(body)
-	if e != nil {
-		return 0, e
-	}
-	for key := range after {
-		if _, _, e = s.path(key); e != nil {
-			return 0, fmt.Errorf("dungeon background missing; reload before saving")
-		}
-	}
-	res, e := db.Exec(`UPDATE opentablemap_state SET rev=rev+1,body=? WHERE id=1 AND rev=?`, string(body), rev)
-	if e != nil {
-		return 0, e
-	}
-	n, e := res.RowsAffected()
-	if e != nil || n != 1 {
-		return n, e
-	}
-	// SQLite committed first. Only images no longer referenced by any dungeon
-	// are removed; failed/conflicting saves cannot delete the old background.
-	for key := range before {
-		if after[key] {
-			continue
-		}
-		p, _, e := s.path(key)
-		if e == nil {
-			e = os.Remove(p)
-		}
-		if e != nil && !os.IsNotExist(e) {
-			log.Printf("opentablemap: cannot remove old dungeon image %s: %v", key, e)
-		}
-	}
-	return n, nil
+	return res.RowsAffected()
 }
 func (s *dungeonStore) serve(w http.ResponseWriter, r *http.Request, path string) {
 	const prefix = "/api/dungeon-image"
