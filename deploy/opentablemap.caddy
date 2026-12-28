@@ -1,0 +1,6 @@
+# Import inside the existing site block. Leave SSE and binary images untouched.
+@mapText {
+	path /opentablemap /opentablemap/*
+	not path /opentablemap/api/events
+}
+encode @mapText zstd gzip

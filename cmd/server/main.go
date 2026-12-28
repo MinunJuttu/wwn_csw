@@ -30,6 +30,7 @@ type contextKey string
 const userContextKey contextKey = "user"
 
 type application struct {
+	templates  *template.Template
 	config     config.Config
 	users      *user.Store
 	sessions   *session.Store
@@ -83,6 +84,11 @@ func main() {
 		)
 	}
 
+	pages, err := loadTemplates()
+	if err != nil {
+		log.Fatalf("template parse error: %v", err)
+	}
+
 	db, err := database.Open("./data/wwn.db")
 	if err != nil {
 		log.Fatalf(
@@ -97,6 +103,7 @@ func main() {
 	)
 
 	app := &application{
+		templates:  pages,
 		config:     cfg,
 		users:      user.NewStore(db),
 		sessions:   session.NewStore(db),
@@ -131,7 +138,7 @@ func main() {
 
 	mux.HandleFunc(
 		"/",
-		homeHandler,
+		app.homeHandler,
 	)
 
 	mux.HandleFunc(
@@ -193,13 +200,21 @@ func main() {
 		cfg.ServerAddress,
 	)
 
+	go func() {
+		for now := range time.Tick(time.Hour) {
+			if _, err := app.sessions.DeleteExpired(now); err != nil {
+				log.Printf("delete expired sessions: %v", err)
+			}
+		}
+	}()
+
 	err = server.ListenAndServe()
 	if err != nil {
 		log.Fatal(err)
 	}
 }
 
-func homeHandler(
+func (app *application) homeHandler(
 	w http.ResponseWriter,
 	r *http.Request,
 ) {
@@ -208,9 +223,9 @@ func homeHandler(
 		return
 	}
 
-	renderTemplate(
+	app.renderTemplate(
 		w,
-		"templates/index.html",
+		"index.html",
 		nil,
 	)
 }
@@ -222,9 +237,9 @@ func (app *application) registerHandler(
 	switch r.Method {
 
 	case http.MethodGet:
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/register.html",
+			"register.html",
 			registerPageData{},
 		)
 
@@ -276,9 +291,9 @@ func (app *application) registerPost(
 	) {
 		data.Error = "Логин должен содержать от 3 до 32 символов: латинские буквы, цифры, _ или -."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/register.html",
+			"register.html",
 			data,
 		)
 
@@ -288,9 +303,9 @@ func (app *application) registerPost(
 	if len([]byte(password)) < 4 {
 		data.Error = "Пароль должен содержать минимум 4 символов."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/register.html",
+			"register.html",
 			data,
 		)
 
@@ -300,9 +315,9 @@ func (app *application) registerPost(
 	if len([]byte(password)) > 72 {
 		data.Error = "Пароль слишком длинный."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/register.html",
+			"register.html",
 			data,
 		)
 
@@ -339,9 +354,9 @@ func (app *application) registerPost(
 	) {
 		data.Error = "Такой логин уже занят."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/register.html",
+			"register.html",
 			data,
 		)
 
@@ -383,9 +398,9 @@ func (app *application) loginHandler(
 				Get("registered") == "1",
 		}
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/login.html",
+			"login.html",
 			data,
 		)
 
@@ -443,9 +458,9 @@ func (app *application) loginPost(
 	) {
 		data.Error = "Неверный логин или пароль."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/login.html",
+			"login.html",
 			data,
 		)
 
@@ -473,9 +488,9 @@ func (app *application) loginPost(
 	) {
 		data.Error = "Неверный логин или пароль."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/login.html",
+			"login.html",
 			data,
 		)
 
@@ -624,9 +639,9 @@ func (app *application) charactersHandler(
 		Characters: characters,
 	}
 
-	renderTemplate(
+	app.renderTemplate(
 		w,
-		"templates/characters.html",
+		"characters.html",
 		data,
 	)
 }
@@ -638,9 +653,9 @@ func (app *application) newCharacterHandler(
 	switch r.Method {
 
 	case http.MethodGet:
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/new_character.html",
+			"new_character.html",
 			newCharacterPageData{},
 		)
 
@@ -687,9 +702,9 @@ func (app *application) newCharacterPost(
 	if len([]rune(name)) < 1 {
 		data.Error = "Укажи имя персонажа."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/new_character.html",
+			"new_character.html",
 			data,
 		)
 
@@ -699,9 +714,9 @@ func (app *application) newCharacterPost(
 	if len([]rune(name)) > 100 {
 		data.Error = "Имя персонажа слишком длинное."
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/new_character.html",
+			"new_character.html",
 			data,
 		)
 
@@ -887,9 +902,9 @@ func (app *application) characterGet(
 			Get("saved") == "1",
 	}
 
-	renderTemplate(
+	app.renderTemplate(
 		w,
-		"templates/character.html",
+		"character.html",
 		data,
 	)
 }
@@ -971,9 +986,9 @@ func (app *application) characterPost(
 			Error:     "Укажи имя персонажа.",
 		}
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/character.html",
+			"character.html",
 			data,
 		)
 
@@ -991,9 +1006,9 @@ func (app *application) characterPost(
 			Error:     "Уровень должен быть числом.",
 		}
 
-		renderTemplate(
+		app.renderTemplate(
 			w,
-			"templates/character.html",
+			"character.html",
 			data,
 		)
 
@@ -1640,27 +1655,7 @@ func (app *application) requireAuth(
 			return
 		}
 
-		userID, err :=
-			app.sessions.GetUserID(
-				cookie.Value,
-			)
-
-		if err != nil {
-			app.clearSessionCookie(w)
-
-			http.Redirect(
-				w,
-				r,
-				"/login",
-				http.StatusSeeOther,
-			)
-
-			return
-		}
-
-		u, err := app.users.GetByID(
-			userID,
-		)
+		u, err := app.sessions.GetUser(cookie.Value)
 
 		if err != nil {
 			app.clearSessionCookie(w)
@@ -1714,39 +1709,19 @@ func (app *application) clearSessionCookie(
 	)
 }
 
-func renderTemplate(
-	w http.ResponseWriter,
-	path string,
-	data any,
-) {
-	tmpl, err := template.ParseFiles(
-		path,
+func loadTemplates() (*template.Template, error) {
+	return template.ParseFiles(
+		"templates/index.html",
+		"templates/register.html",
+		"templates/login.html",
+		"templates/characters.html",
+		"templates/new_character.html",
+		"templates/character.html",
 	)
+}
 
-	if err != nil {
-		log.Printf(
-			"template parse error: %v",
-			err,
-		)
-
-		http.Error(
-			w,
-			"Internal Server Error",
-			http.StatusInternalServerError,
-		)
-
-		return
-	}
-
-	err = tmpl.Execute(
-		w,
-		data,
-	)
-
-	if err != nil {
-		log.Printf(
-			"template execute error: %v",
-			err,
-		)
+func (app *application) renderTemplate(w http.ResponseWriter, name string, data any) {
+	if err := app.templates.ExecuteTemplate(w, name, data); err != nil {
+		log.Printf("template execute error (%s): %v", name, err)
 	}
 }

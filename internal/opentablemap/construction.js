@@ -356,7 +356,7 @@ function textureImage(path,kind){
  let image=textureImages.get(path);
  if(!image){
   image=new Image();
-  image.onload=()=>drawFloor();
+  image.onload=()=>{image.onload=null;drawFloor()};
   textureImages.set(path,image);
   image.src=url(path);
  }

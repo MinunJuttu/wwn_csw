@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"strings"
-	"time"
 )
 
 //go:embed index.html app.js templates.js game.js rooms.js dungeon_editor.js construction.js workspace.js style.css
@@ -29,6 +28,11 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 	if root == "" {
 		root = "map_assets"
 	}
+	files, err := embeddedFiles()
+	if err != nil {
+		return err
+	}
+	catalog := &assetCache{root: root}
 	const base = "/opentablemap"
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
@@ -53,7 +57,7 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 			return
 		}
 		if path == "/api/templates" {
-			serveTemplates(db, w, r)
+			images.serveTemplates(db, w, r)
 			return
 		}
 		if path == "/api/dungeons" {
@@ -76,47 +80,18 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 				fmt.Fprint(w, data)
 				return
 			}
-			f, ok := w.(http.Flusher)
-			if !ok {
-				http.Error(w, "Streaming unavailable", 500)
-				return
-			}
-			w.Header().Set("Content-Type", "text/event-stream")
-			w.Header().Set("X-Accel-Buffering", "no")
-			ticker := time.NewTicker(time.Second)
-			defer ticker.Stop()
-			last := ""
-			controller := http.NewResponseController(w)
-			for {
-				rev, err := revisions(r.Context(), db, id)
-				if err != nil {
-					return
-				}
-				// Keep the write timeout per event rather than per SSE session.
-				_ = controller.SetWriteDeadline(time.Now().Add(15 * time.Second))
-				if rev != last {
-					if _, err := fmt.Fprintf(w, "data: %s\n\n", rev); err != nil {
-						return
-					}
-					f.Flush()
-					last = rev
-				} else {
-					if _, err := fmt.Fprint(w, ": heartbeat\n\n"); err != nil {
-						return
-					}
-					f.Flush()
-				}
-				select {
-				case <-r.Context().Done():
-					return
-				case <-ticker.C:
-				}
-			}
+			images.events.serve(db, w, r, id)
+			return
 		}
 		if path == "/api/state" {
 			w.Header().Set("Content-Type", "application/json")
 			switch r.Method {
+			case "PATCH":
+				images.serveWorldPatch(db, w, r)
 			case "GET":
+				if images.serveChanges(db, w, r, "") {
+					return
+				}
 				var rev int
 				var body string
 				if db.QueryRow(`SELECT rev,body FROM opentablemap_state WHERE id=1`).Scan(&rev, &body) != nil {
@@ -130,14 +105,14 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 					return
 				}
 				var v struct {
-					Rev  int             `json:"rev"`
+					Rev  *int            `json:"rev"`
 					Body json.RawMessage `json:"body"`
 				}
-				if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&v) != nil || len(v.Body) == 0 || v.Body[0] != '{' {
+				if json.NewDecoder(http.MaxBytesReader(w, r.Body, 32<<20)).Decode(&v) != nil || v.Rev == nil || len(v.Body) == 0 || v.Body[0] != '{' {
 					http.Error(w, "Invalid state", 400)
 					return
 				}
-				n, e := images.updateState(db, v.Rev, v.Body)
+				n, e := images.updateState(db, *v.Rev, v.Body)
 				if e != nil {
 					http.Error(w, "State save failed: "+e.Error(), 500)
 					return
@@ -146,7 +121,7 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 					http.Error(w, "Conflict", 409)
 					return
 				}
-				json.NewEncoder(w).Encode(map[string]int{"rev": v.Rev + 1})
+				json.NewEncoder(w).Encode(map[string]int{"rev": *v.Rev + 1})
 			default:
 				http.Error(w, "Method", 405)
 			}
@@ -157,8 +132,7 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 			return
 		}
 		if path == "/api/assets" {
-			w.Header().Set("Content-Type", "application/json")
-			json.NewEncoder(w).Encode(assetCatalog(root))
+			catalog.serve(w, r)
 			return
 		}
 		if strings.HasPrefix(path, "/assets/") {
@@ -169,14 +143,7 @@ func Register(mux *http.ServeMux, db *sql.DB) error {
 		if name == "" {
 			name = "index.html"
 		}
-		if name != "index.html" && name != "app.js" && name != "templates.js" && name != "game.js" && name != "rooms.js" && name != "dungeon_editor.js" && name != "construction.js" && name != "workspace.js" && name != "style.css" {
-			http.NotFound(w, r)
-			return
-		}
-		data, _ := assets.ReadFile(name)
-		types := map[string]string{"index.html": "text/html; charset=utf-8", "templates.js": "text/javascript; charset=utf-8", "game.js": "text/javascript; charset=utf-8", "rooms.js": "text/javascript; charset=utf-8", "app.js": "text/javascript; charset=utf-8", "dungeon_editor.js": "text/javascript; charset=utf-8", "construction.js": "text/javascript; charset=utf-8", "workspace.js": "text/javascript; charset=utf-8", "style.css": "text/css; charset=utf-8"}
-		w.Header().Set("Content-Type", types[name])
-		w.Write(data)
+		serveEmbedded(w, r, name, files)
 	})
 	mux.Handle(base, h)
 	mux.Handle(base+"/", h)

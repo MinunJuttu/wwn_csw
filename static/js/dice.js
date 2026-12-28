@@ -12,7 +12,7 @@ const shapes = {
   20:['M24 2 44 13 46 34 24 46 2 34 4 13Z','M24 2 10 16 24 40 38 16 24 2M10 16H38M2 34 10 16M46 34 38 16M24 40V46M24 40 2 34M24 40 46 34'],
   100:['M24 2 42 8 47 24 42 40 24 46 6 40 1 24 6 8Z','M24 2 13 12 8 24 13 36 24 46 35 36 40 24 35 12 24 2M6 8 13 12M42 8 35 12M6 40 13 36M42 40 35 36']
 };
-let selected=[], proposal=[], current=null, admin=false, records=[], hasMore=false, historySeq=0, historyBusy=false, mainBusy=false, proposalBusy=false;
+let selected=[], proposal=[], current=null, admin=false, records=[], historyRev="", historyBusy=false, expanded=false, mainBusy=false, proposalBusy=false;
 const detailID=location.pathname.match(/^\/dice\/([a-f0-9]{32})$/)?.[1];
 function el(tag,cls,text){const e=document.createElement(tag);if(cls)e.className=cls;if(text!==undefined)e.textContent=text;return e;}
 function svgEl(tag,attrs){const e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);return e;}
@@ -33,9 +33,84 @@ function add(s,p=false){if(p?proposalBusy:mainBusy)return;const arr=p?proposal:s
 function results(r,animate=false){const e=el('div','dice-results');r.dice.forEach((s,i)=>{const d=die(s,r.results?.[i]);if(animate)d.classList.add('dice-animate');e.append(d);});return e;}
 function showResult(r,animate=false){const arena=$('arena');arena.replaceChildren();if(!r.results){arena.append(el('p','dice-muted','Бросок ещё не сделан. Нажми «Бросить».'));return;}arena.append(results(r,animate),el('p','dice-total','Сумма: '+r.results.reduce((a,b)=>a+b,0)));const a=el('a',null,'Открыть результат');a.href='/dice/'+r.id;if(!detailID)arena.append(a);}
 function showDetail(r,animate=false){current=r;$('detail-title').textContent=r.title|| (r.proposed?'Предложенный бросок':'Бросок');$('detail-description').textContent=r.description;$('detail-meta').textContent=(r.proposed?'Предложенный бросок · ':'')+(r.rolled_at?dateText(r.rolled_at):'Создан '+dateText(r.created_at));$('detail-dice').replaceChildren(...r.dice.map(s=>die(s)));$('detail-actions').hidden=false;$('execute').hidden=!!r.rolled_at;showResult(r,animate);}
-function historyEntry(r){const card=el('article','dice-history-entry');const time=el('time',null,dateText(r.rolled_at));time.dateTime=r.rolled_at;card.append(time);if(r.proposed)card.append(el('div','dice-proposed','Предложенный бросок'));if(r.title)card.append(el('h3',null,r.title));if(r.description)card.append(el('p',null,r.description));card.append(results(r));const actions=el('div','dice-entry-actions');const a=el('a',null,'Открыть');a.href='/dice/'+r.id;const cp=el('button','dice-secondary','Копировать ссылку');cp.type='button';cp.addEventListener('click',()=>copy(copyURL(r.id),'history-message'));actions.append(a,cp);if(admin){const del=el('button','dice-danger','Удалить');del.type='button';del.addEventListener('click',async()=>{if(!confirm('Удалить этот бросок из истории? Ссылка перестанет работать.'))return;del.disabled=true;try{await api('rolls/'+r.id,'DELETE');if(detailID===r.id){$('detail-actions').hidden=true;$('arena').replaceChildren(el('p','dice-muted','Бросок удалён'));}await refreshHistory();}catch(e){message('history-message',e.message);if(e.status===403)refreshHistory();}finally{del.disabled=false;}});actions.append(del);}card.append(actions);return card;}
-function renderHistory(){const list=$('history-list');const pos=list.scrollTop;list.replaceChildren(...records.map(historyEntry));if(!records.length)list.append(el('p','dice-muted','Бросков пока нет.'));list.scrollTop=pos;$('more').hidden=!hasMore;$('lock').textContent=admin?'🔓':'🔒';$('lock').title=admin?'Закрыть доступ к удалению':'Открыть доступ к удалению';$('lock').setAttribute('aria-label',$('lock').title);}
-async function refreshHistory(append=false){if(append&&historyBusy)return;const seq=++historySeq;historyBusy=true;const last=records.at(-1);try{const path='history'+(append&&last?'?'+new URLSearchParams({before:last.rolled_at,id:last.id}):'');const data=await api(path);if(seq!==historySeq)return;admin=data.admin;records=append?[...records,...data.rolls.filter(r=>!records.some(x=>x.id===r.id))]:data.rolls;hasMore=data.more;renderHistory();}catch(e){if(seq===historySeq)message('history-message',e.message);}finally{if(seq===historySeq)historyBusy=false;}}
+function historyEntry(r){const card=el('article','dice-history-entry');const time=el('time',null,dateText(r.rolled_at));time.dateTime=r.rolled_at;card.append(time);if(r.proposed)card.append(el('div','dice-proposed','Предложенный бросок'));if(r.title)card.append(el('h3',null,r.title));if(r.description)card.append(el('p',null,r.description));card.append(results(r));const actions=el('div','dice-entry-actions');const a=el('a',null,'Открыть');a.href='/dice/'+r.id;const cp=el('button','dice-secondary','Копировать ссылку');cp.type='button';cp.addEventListener('click',()=>copy(copyURL(r.id),'history-message'));actions.append(a,cp);if(admin)addDeleteButton(actions,r);card.append(actions);return card;}
+function addDeleteButton(actions,r){const del=el('button','dice-danger','Удалить');del.type='button';del.addEventListener('click',async()=>{if(!confirm('Удалить этот бросок из истории? Ссылка перестанет работать.'))return;del.disabled=true;try{await api('rolls/'+r.id,'DELETE');if(detailID===r.id){$('detail-actions').hidden=true;$('arena').replaceChildren(el('p','dice-muted','Бросок удалён'));}await refreshHistory();}catch(e){message('history-message',e.message);if(e.status===403)refreshHistory();}finally{del.disabled=false;}});actions.append(del);}
+const historyCards=new Map();
+function renderHistory(next,more,isAdmin){
+ const list=$('history-list'),ids=new Set(next.map(r=>r.id));
+ const top=list.getBoundingClientRect().top;
+ const anchor=list.scrollTop>0&&records.find(r=>ids.has(r.id)&&historyCards.get(r.id).getBoundingClientRect().bottom>top);
+ const node=anchor&&historyCards.get(anchor.id),offset=node&&node.getBoundingClientRect().top;
+ const changedRole=admin!==isAdmin;
+ admin=isAdmin;
+ for(const [id,card] of historyCards){
+  if(!ids.has(id)){card.remove();historyCards.delete(id);}
+ }
+ if(next.length&&!records.length)list.firstChild?.remove();
+ let cursor=list.firstChild;
+ for(const r of next){
+  let card=historyCards.get(r.id);
+  if(!card){
+   card=historyEntry(r);
+   historyCards.set(r.id,card);
+   list.insertBefore(card,cursor);
+  }else if(changedRole){
+   if(admin)addDeleteButton(card.querySelector('.dice-entry-actions'),r);
+   else card.querySelector('.dice-danger')?.remove();
+  }
+  cursor=card.nextSibling;
+ }
+ records=next;
+ if(!list.firstChild)list.append(el('p','dice-muted','Бросков пока нет.'));
+ $('more').hidden=!more;
+ if(changedRole){
+  $('lock').textContent=admin?'🔓':'🔒';
+  $('lock').title=admin?'Закрыть доступ к удалению':'Открыть доступ к удалению';
+  $('lock').setAttribute('aria-label',$('lock').title);
+ }
+ if(node)list.scrollTop+=node.getBoundingClientRect().top-offset;
+ else list.scrollTop=0;
+}
+function olderPage(last){
+ return api('history?'+new URLSearchParams({before:last.rolled_at,id:last.id}));
+}
+function newer(a,b){
+ return a.rolled_at>b.rolled_at||(a.rolled_at===b.rolled_at&&a.id>b.id);
+}
+async function refreshHistory(append=false){
+ if(historyBusy){await historyBusy;return refreshHistory(append);}
+ historyBusy=loadHistory(append).catch(e=>message('history-message',e.message));
+ try{await historyBusy;}finally{historyBusy=false;}
+}
+async function loadHistory(append){
+ const last=records.at(-1);
+ if(append&&last){
+  const page=await olderPage(last);
+  expanded=true;
+  renderHistory(records.concat(page.rolls),page.more,page.admin);
+  // An older page cannot validate the head of the list.
+  if(page.rev!==historyRev)await loadHistory(false);
+  return;
+ }
+ const data=await api(historyRev?'history?since='+encodeURIComponent(historyRev):'history');
+ if(data.unchanged){
+  if(admin!==data.admin)renderHistory(records,!$('more').hidden,data.admin);
+  return;
+ }
+ const next=data.rolls;
+ let more=data.more;
+ // Keep the loaded range even if new rolls moved its end across a page boundary.
+ if(last&&(expanded||$('history-list').scrollTop>0)){
+  while(more&&newer(next.at(-1),last)){
+   const page=await olderPage(next.at(-1));
+   next.push(...page.rolls);
+   more=page.more;
+  }
+  while(next.length>50&&newer(last,next.at(-1))){next.pop();more=true;}
+ }
+ renderHistory(next,more,data.admin);
+ historyRev=data.rev;
+}
 function input(p=false){return {dice:[...(p?proposal:selected)],title:$(p?'proposal-title':'title').value,description:$(p?'proposal-description':'description').value};}
 renderPalette('palette',s=>add(s));renderPalette('proposal-palette',s=>add(s,true));renderSelection();
 $('clear').addEventListener('click',()=>{if(mainBusy)return;selected=[];renderSelection();message('main-message');});
@@ -51,5 +126,7 @@ $('proposal-dialog').addEventListener('cancel',e=>{if(proposalBusy)e.preventDefa
 $('lock').addEventListener('click',async()=>{if(admin){try{await api('admin/logout','POST',{});await refreshHistory();}catch(e){message('history-message',e.message);}return;}$('password').value='';message('admin-message');$('admin-dialog').showModal();});
 $('admin-form').addEventListener('submit',async e=>{e.preventDefault();const button=e.submitter;button.disabled=true;try{await api('admin/login','POST',{password:$('password').value});$('password').value='';$('admin-dialog').close();await refreshHistory();}catch(err){message('admin-message',err.message);}finally{button.disabled=false;}});
 if(detailID){$('normal').hidden=true;$('composer').hidden=true;$('detail').hidden=false;api('rolls/'+detailID).then(r=>showDetail(r)).catch(e=>{message('main-message',e.message);$('arena').replaceChildren(el('p','dice-muted','Бросок недоступен'));});}
-refreshHistory();setInterval(()=>{if(!document.hidden&&!historyBusy&&records.length<=50)refreshHistory();},12000);
+refreshHistory();
+setInterval(()=>{if(!document.hidden&&!historyBusy)refreshHistory();},12000);
+document.addEventListener('visibilitychange',()=>{if(!document.hidden)refreshHistory();});
 })();

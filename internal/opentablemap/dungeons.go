@@ -380,6 +380,13 @@ func (s *dungeonStore) patchDungeon(db *sql.DB, id string, p dungeonPatch) (int,
 	if err = tx.Commit(); err != nil {
 		return 0, err
 	}
+	// Observers fetch descriptions lazily by reference, as with a full GET.
+	for i := range p.Changes {
+		p.Changes[i].Text = nil
+	}
+	batch, _ := json.Marshal(document{"changes": p.Changes, "bytes": used})
+	s.changes.add(id, rev+1, batch)
+	s.events.notify()
 	if image != old {
 		s.removeUnusedImage(db, old)
 	}
@@ -427,6 +434,8 @@ func (s *dungeonStore) deleteDungeon(db *sql.DB, id string, rev int) error {
 	if err = tx.Commit(); err != nil {
 		return err
 	}
+	s.changes.forget(id)
+	s.events.notify()
 	s.removeUnusedImage(db, image)
 	return nil
 }
@@ -462,6 +471,9 @@ func (s *dungeonStore) serveDungeon(db *sql.DB, w http.ResponseWriter, r *http.R
 			err = db.QueryRow("SELECT description FROM otm_descriptions WHERE dungeon=? AND ref=?", id, ref).Scan(&text)
 			result = text
 		default:
+			if s.serveChanges(db, w, r, id) {
+				return
+			}
 			result, err = loadDungeon(db, id)
 		}
 	case "DELETE":

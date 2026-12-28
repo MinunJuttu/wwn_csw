@@ -15,8 +15,10 @@ import (
 	"net/http"
 	"os"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -55,6 +57,7 @@ type Service struct {
 	check         func(string, string) bool
 	mu            sync.Mutex
 	writes        sync.Mutex
+	historyRev    atomic.Uint64
 	sessions      map[string]time.Time
 	loginAttempts []time.Time
 }
@@ -73,7 +76,10 @@ func newService(db *sql.DB, secure bool, hash string, check func(string, string)
 	if _, err := db.Exec(schema); err != nil {
 		return nil, fmt.Errorf("dice schema: %w", err)
 	}
-	return &Service{db: db, secure: secure, hash: hash, check: check, sessions: map[string]time.Time{}}, nil
+	s := &Service{db: db, secure: secure, hash: hash, check: check, sessions: map[string]time.Time{}}
+	// Invalidate outstanding browser snapshots when this process restarts.
+	s.historyRev.Store(uint64(time.Now().UnixNano()))
+	return s, nil
 }
 func now() string { return time.Now().UTC().Format(timeLayout) }
 func token(n int) (string, error) {
@@ -158,6 +164,9 @@ func (s *Service) create(ctx context.Context, in Input, proposed bool) (Roll, er
 	s.writes.Lock()
 	defer s.writes.Unlock()
 	_, e = s.db.ExecContext(ctx, `INSERT INTO dice_rolls(id,title,description,dice,results,proposed,created_at,rolled_at) VALUES(?,?,?,?,?,?,?,?)`, id, in.Title, in.Description, encoded(in.Dice), result, proposed, r.CreatedAt, at)
+	if e == nil && !proposed {
+		s.historyRev.Add(1)
+	}
 	return r, e
 }
 func (s *Service) execute(ctx context.Context, id string) (Roll, error) {
@@ -182,6 +191,7 @@ func (s *Service) execute(ctx context.Context, id string) (Roll, error) {
 	if e != nil {
 		return r, e
 	}
+	s.historyRev.Add(1)
 	return s.get(ctx, id)
 }
 func (s *Service) history(ctx context.Context, before, afterID string) ([]Roll, error) {
@@ -284,12 +294,20 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request) {
 		if !method(w, r, "GET") {
 			return
 		}
-		before, id := r.URL.Query().Get("before"), r.URL.Query().Get("id")
+		q := r.URL.Query()
+		before, id := q.Get("before"), q.Get("id")
 		if before != "" {
 			if _, e := time.Parse(timeLayout, before); e != nil || !idPattern.MatchString(id) {
 				fail(w, 400, "Некорректный курсор")
 				return
 			}
+		}
+		// Read before SELECT so a concurrent commit can only cause an extra refresh.
+		rev := strconv.FormatUint(s.historyRev.Load(), 10)
+		admin := s.isAdmin(r)
+		if before == "" && q.Get("since") == rev {
+			send(w, 200, map[string]bool{"unchanged": true, "admin": admin})
+			return
 		}
 		rs, e := s.history(ctx, before, id)
 		if e != nil {
@@ -300,7 +318,7 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request) {
 		if more {
 			rs = rs[:50]
 		}
-		send(w, 200, map[string]any{"rolls": rs, "more": more, "admin": s.isAdmin(r)})
+		send(w, 200, map[string]any{"rolls": rs, "more": more, "admin": admin, "rev": rev})
 	case "roll", "propose":
 		if !method(w, r, "POST") {
 			return
@@ -381,6 +399,7 @@ func (s *Service) route(w http.ResponseWriter, r *http.Request) {
 				fail(w, 404, "Бросок не найден")
 				return
 			}
+			s.historyRev.Add(1)
 			send(w, 200, map[string]bool{"deleted": true})
 			return
 		}

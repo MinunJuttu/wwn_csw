@@ -162,7 +162,7 @@ func changeTemplate(db *sql.DB, method string, t *templateEntry) error {
 	return tx.Commit()
 }
 
-func serveTemplates(db *sql.DB, w http.ResponseWriter, r *http.Request) {
+func (s *dungeonStore) serveTemplates(db *sql.DB, w http.ResponseWriter, r *http.Request) {
 	var item templateEntry
 	var err error
 	var result any = &item
@@ -186,6 +186,9 @@ func serveTemplates(db *sql.DB, w http.ResponseWriter, r *http.Request) {
 			err = errInvalidPart
 		} else {
 			err = changeTemplate(db, r.Method, &item)
+			if err == nil {
+				s.events.notify()
+			}
 		}
 	default:
 		http.Error(w, "Method", 405)

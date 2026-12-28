@@ -71,7 +71,7 @@ func (s *Store) Create(
 }
 
 // ListByUserID возвращает только персонажей
-// конкретного пользователя.
+// конкретного пользователя без JSON листов.
 func (s *Store) ListByUserID(
 	userID int64,
 ) ([]Character, error) {
@@ -84,7 +84,6 @@ func (s *Store) ListByUserID(
 			level,
 			class,
 			sheet_version,
-			data,
 			created_at,
 			updated_at
 		FROM characters
@@ -114,7 +113,6 @@ func (s *Store) ListByUserID(
 			&c.Level,
 			&c.Class,
 			&c.SheetVersion,
-			&c.Data,
 			&c.CreatedAt,
 			&c.UpdatedAt,
 		)

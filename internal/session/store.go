@@ -9,6 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"time"
+
+	"github.com/MinunJuttu/wwn_csw/internal/user"
 )
 
 var ErrNotFound = errors.New("session not found")
@@ -65,33 +67,35 @@ func (s *Store) Create(userID int64) (string, time.Time, error) {
 	return token, expiresAt, nil
 }
 
-// GetUserID ищет действующую сессию
-// и возвращает ID её пользователя.
-func (s *Store) GetUserID(token string) (int64, error) {
-	tokenHash := hashToken(token)
-
-	var userID int64
-
-	err := s.db.QueryRow(
-		`
-		SELECT user_id
-		FROM sessions
-		WHERE token_hash = ?
-		  AND expires_at > ?
-		`,
-		tokenHash,
-		time.Now().UTC().Format(time.RFC3339),
-	).Scan(&userID)
-
+// GetUser возвращает только поля пользователя, необходимые обработчикам.
+func (s *Store) GetUser(token string) (user.User, error) {
+	var u user.User
+	err := s.db.QueryRow(`
+		SELECT u.id, u.username
+		FROM sessions AS s
+		JOIN users AS u ON u.id = s.user_id
+		WHERE s.token_hash = ? AND s.expires_at > ?
+	`, hashToken(token), time.Now().UTC().Format(time.RFC3339)).Scan(&u.ID, &u.Username)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrNotFound
+		return user.User{}, ErrNotFound
 	}
+	if err != nil {
+		return user.User{}, err
+	}
+	return u, nil
+}
 
+// DeleteExpired удаляет одну порцию, чтобы недолго удерживать блокировку записи.
+func (s *Store) DeleteExpired(now time.Time) (int64, error) {
+	result, err := s.db.Exec(`
+		DELETE FROM sessions WHERE id IN (
+			SELECT id FROM sessions WHERE expires_at <= ? LIMIT 50
+		)
+	`, now.UTC().Format(time.RFC3339))
 	if err != nil {
 		return 0, err
 	}
-
-	return userID, nil
+	return result.RowsAffected()
 }
 
 // Delete уничтожает конкретную сессию.

@@ -29,10 +29,6 @@ CREATE TABLE IF NOT EXISTS sessions (
         ON DELETE CASCADE
 );
 
-CREATE INDEX IF NOT EXISTS idx_sessions_token_hash
-ON sessions(token_hash);
-
-
 CREATE TABLE IF NOT EXISTS characters (
     id INTEGER PRIMARY KEY,
 

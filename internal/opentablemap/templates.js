@@ -10,7 +10,7 @@ function applyTemplates(list,rev){
  templateList=list;
  if(rev!==undefined)templateRev=rev;
  if(stampPreview&&!list.some(t=>t.id===stampPreview.id))cancelTemplate();
- else if(currentDungeon&&dungeonMode==='edit')tools();
+ else if(currentDungeon&&dungeonMode==='edit')redrawRemote(tools);
 }
 function cancelTemplate(){
  stampPreview=null;

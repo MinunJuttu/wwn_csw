@@ -2,6 +2,7 @@ package opentablemap
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -22,11 +24,16 @@ import (
 
 const dungeonMaxBytes = 100 << 20
 const dungeonMaxPixels = 32000000
+const uploadTimeout = 5 * time.Minute
+const decodeTimeout = 30 * time.Second
 
 type dungeonStore struct {
-	dir    string
-	mu     sync.Mutex // serializes state updates and publication/deletion of files
-	upload chan struct{}
+	events  revisionEvents
+	changes changeLog
+	dir     string
+	mu      sync.Mutex // serializes state updates and publication/deletion of files
+	upload  chan struct{}
+	decoder chan struct{}
 }
 
 // Read legacy references before moving dungeons out of world state.
@@ -91,7 +98,7 @@ func newDungeonStore(db *sql.DB) (*dungeonStore, error) {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return nil, err
 	}
-	s := &dungeonStore{dir: dir, upload: make(chan struct{}, 1)}
+	s := &dungeonStore{dir: dir, upload: make(chan struct{}, 2), decoder: make(chan struct{}, 1)}
 	var body []byte
 	if err := db.QueryRow(`SELECT body FROM opentablemap_state WHERE id=1`).Scan(&body); err != nil {
 		return nil, err
@@ -197,12 +204,48 @@ func (s *dungeonStore) updateState(db *sql.DB, rev int, body []byte) (int64, err
 	if _, ok := state["dungeons"]; ok {
 		return 0, nil
 	}
-	res, err := db.Exec("UPDATE opentablemap_state SET rev=rev+1,body=? WHERE id=1", string(body), rev)
+	res, err := db.Exec("UPDATE opentablemap_state SET rev=rev+1,body=? WHERE id=1 AND rev=?", string(body), rev)
 	if err != nil {
 		return 0, err
 	}
-	return res.RowsAffected()
+	n, err := res.RowsAffected()
+	if err == nil && n == 1 {
+		s.events.notify()
+	}
+	return n, err
 }
+
+// Stop copying or decoding as soon as the client disconnects.
+type uploadReader struct {
+	ctx context.Context
+	src io.Reader
+}
+
+func (r uploadReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+	return r.src.Read(p)
+}
+
+// Two files may stream to disk, but only one full raster is decoded at a time.
+// The second request waits without holding the map lock or a DB connection.
+func (s *dungeonStore) decode(ctx context.Context, f io.Reader, pixels int) error {
+	select {
+	case s.decoder <- struct{}{}:
+		defer func() { <-s.decoder }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	_, _, err := image.Decode(uploadReader{ctx, f})
+	// A 16 MP RGBA raster takes 61 MiB. Under repeated large uploads the
+	// previous raster otherwise survives until the next decode allocates one.
+	if err == nil && pixels >= 16_000_000 {
+		runtime.GC()
+	}
+	return err
+}
+
 func (s *dungeonStore) serve(w http.ResponseWriter, r *http.Request, path string) {
 	const prefix = "/api/dungeon-image"
 	if path == prefix {
@@ -214,17 +257,23 @@ func (s *dungeonStore) serve(w http.ResponseWriter, r *http.Request, path string
 			http.Error(w, "Forbidden", 403)
 			return
 		}
-		select {
-		case s.upload <- struct{}{}:
-			defer func() { <-s.upload }()
-		default:
-			http.Error(w, "Another image upload is in progress; retry", 429)
-			return
-		}
 		if r.ContentLength > dungeonMaxBytes {
 			http.Error(w, "Image exceeds 100 MiB", 413)
 			return
 		}
+		select {
+		case s.upload <- struct{}{}:
+			defer func() { <-s.upload }()
+		default:
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "Too many image uploads; retry", 429)
+			return
+		}
+		// Override the server's 15-second limits only for an admitted upload.
+		controller := http.NewResponseController(w)
+		deadline := time.Now().Add(uploadTimeout)
+		_ = controller.SetReadDeadline(deadline)
+		_ = controller.SetWriteDeadline(deadline.Add(decodeTimeout + 5*time.Second))
 		f, e := os.CreateTemp(s.dir, ".upload-")
 		if e != nil {
 			http.Error(w, "Cannot create image file", 500)
@@ -233,10 +282,13 @@ func (s *dungeonStore) serve(w http.ResponseWriter, r *http.Request, path string
 		defer os.Remove(f.Name())
 		defer f.Close()
 		hash := sha256.New()
-		_, e = io.Copy(io.MultiWriter(f, hash), http.MaxBytesReader(w, r.Body, dungeonMaxBytes))
+		body := http.MaxBytesReader(w, r.Body, dungeonMaxBytes)
+		_, e = io.Copy(io.MultiWriter(f, hash), uploadReader{r.Context(), body})
 		if e != nil {
 			if _, ok := e.(*http.MaxBytesError); ok {
 				http.Error(w, "Image exceeds 100 MiB", 413)
+			} else if r.Context().Err() != nil || os.IsTimeout(e) {
+				http.Error(w, "Upload interrupted", http.StatusRequestTimeout)
 			} else {
 				http.Error(w, "Upload failed", 500)
 			}
@@ -246,7 +298,14 @@ func (s *dungeonStore) serve(w http.ResponseWriter, r *http.Request, path string
 			http.Error(w, "File error", 500)
 			return
 		}
-		cfg, format, e := image.DecodeConfig(f)
+		ctx, cancel := context.WithTimeout(r.Context(), decodeTimeout)
+		defer cancel()
+		_ = controller.SetWriteDeadline(time.Now().Add(decodeTimeout + 5*time.Second))
+		cfg, format, e := image.DecodeConfig(uploadReader{ctx, f})
+		if ctx.Err() != nil {
+			http.Error(w, "Upload interrupted", http.StatusRequestTimeout)
+			return
+		}
 		if e != nil || (format != "png" && format != "jpeg") || cfg.Width <= 0 || cfg.Height <= 0 || cfg.Width > 32768 || cfg.Height > 32768 || int64(cfg.Width)*int64(cfg.Height) > dungeonMaxPixels {
 			http.Error(w, "Only PNG/JPEG, up to 32 million pixels", 400)
 			return
@@ -255,7 +314,12 @@ func (s *dungeonStore) serve(w http.ResponseWriter, r *http.Request, path string
 			http.Error(w, "File error", 500)
 			return
 		}
-		if _, _, e = image.Decode(f); e != nil {
+		e = s.decode(ctx, f, cfg.Width*cfg.Height)
+		if ctx.Err() != nil {
+			http.Error(w, "Image validation interrupted", http.StatusRequestTimeout)
+			return
+		}
+		if e != nil {
 			http.Error(w, "Invalid image", 400)
 			return
 		}
@@ -270,6 +334,10 @@ func (s *dungeonStore) serve(w http.ResponseWriter, r *http.Request, path string
 		key := hex.EncodeToString(hash.Sum(nil))
 		s.mu.Lock()
 		defer s.mu.Unlock()
+		if ctx.Err() != nil {
+			http.Error(w, "Upload interrupted", http.StatusRequestTimeout)
+			return
+		}
 		if _, _, e = s.path(key); os.IsNotExist(e) {
 			e = os.Rename(f.Name(), filepath.Join(s.dir, key+"."+format))
 			if e == nil {

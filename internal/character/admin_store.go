@@ -11,6 +11,7 @@ type CharacterWithOwner struct {
 	OwnerUsername string
 }
 
+// ListAllWithOwners возвращает персонажей и имена владельцев без JSON листов.
 func (s *Store) ListAllWithOwners() ([]CharacterWithOwner, error) {
 	rows, err := s.db.Query(
 		`SELECT
@@ -20,7 +21,6 @@ func (s *Store) ListAllWithOwners() ([]CharacterWithOwner, error) {
 			c.level,
 			c.class,
 			c.sheet_version,
-			c.data,
 			c.created_at,
 			c.updated_at,
 			u.username
@@ -44,7 +44,6 @@ func (s *Store) ListAllWithOwners() ([]CharacterWithOwner, error) {
 			&c.Level,
 			&c.Class,
 			&c.SheetVersion,
-			&c.Data,
 			&c.CreatedAt,
 			&c.UpdatedAt,
 			&c.OwnerUsername,

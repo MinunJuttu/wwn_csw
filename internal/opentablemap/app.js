@@ -5,6 +5,33 @@ const id=()=>crypto.randomUUID(), clone=x=>JSON.parse(JSON.stringify(x)), url=p=
  const version=assets?.versions[p];
  return B+'/assets/'+p.split('/').map(encodeURIComponent).join('/')+(version?'?v='+version:'');
 };
+// Keep the full set of world icons ready for edits and incoming SSE changes.
+function addAssets(entries){
+ for(const [path,version] of entries){
+  assets.versions[path]=version;
+  if(path.startsWith('icons/'))assets.icons.push(path);
+  else if(path.startsWith('fonts/'))assets.fonts.push(path);
+  else if(path.startsWith('dungeons/')&&!path.startsWith('dungeons/previews/'))assets.dungeons.push(path);
+ }
+}
+let dungeonAssets;
+function loadDungeonAssets(){
+ return dungeonAssets??=mapJSON('assets?section=dungeons').then(addAssets).catch(e=>{
+  dungeonAssets=null;throw e;
+ });
+}
+function preloadDungeonAssets(){
+ if(assets)loadDungeonAssets().catch(()=>{}); // Opening a dungeon retries and reports errors.
+}
+const mapFonts=new Map();
+function prepareFonts(objects){
+ const names=objects&&new Set(objects.filter(o=>o.kind==='text').map(o=>o.font));
+ const loads=[];
+ for(const [name,face] of mapFonts){
+  if((!names||names.has(name))&&face.status!=='loaded')loads.push(face.load());
+ }
+ return Promise.allSettled(loads);
+}
 function el(tag,attrs={},parent){const e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))e.setAttribute(k,v);if(parent)parent.append(e);return e}
 function status(s,tone='neutral'){$('status').textContent=s;$('status').dataset.tone=tone;updateHistoryButtons()}
 function connection(s,tone='neutral'){$('connection').textContent=s;$('connection').dataset.tone=tone}
@@ -21,6 +48,9 @@ function refreshLayerMenu(){
 function changeLayer(k,value){if(gesture){refreshLayerMenu();return}visibility[k]=value;clearSelection();$('tip').hidden=true;refreshLayerMenu();redraw()}
 function setupWorkspace(){
  setupEditor();
+ const dungeonButton=document.querySelector('[data-mode="dungeon"]');
+ dungeonButton.addEventListener('pointerenter',preloadDungeonAssets);
+ dungeonButton.addEventListener('focus',preloadDungeonAssets);
  for(const [k,label] of Object.entries(layerLabels)){const l=node('label',$('layer-options'),'layer-choice');const i=node('input',l);i.type='checkbox';i.id='layer-'+k;i.checked=true;i.onchange=()=>changeLayer(k,i.checked);node('span',l,'',label)}
  $('show-layers').onclick=()=>{if(gesture)return;if(currentDungeon)hiddenLayers.clear();else for(const k of Object.keys(visibility))visibility[k]=true;refreshLayerMenu();redraw()};
  $('undo').onclick=()=>undo();$('redo').onclick=()=>undo(true);
@@ -33,14 +63,284 @@ function activateTool(k){if(gesture)return;if(k!=='stamp')stampPreview=null;card
 
 // Changes are recorded per object / field, not as whole-map undo snapshots.
 let baseline,undoStack=[],redoStack=[],pending=0,refreshing=false,needsRefresh=false;
-const equal=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
-function diff(a,b,path=[]){if(equal(a,b))return [];if(path.length===1&&path[0]==='factionInitiative')return [{path,before:a,after:b}];if(a&&b&&typeof a==='object'&&typeof b==='object'&&!Array.isArray(a)&&!Array.isArray(b)){return [...new Set([...Object.keys(a),...Object.keys(b)])].flatMap(k=>diff(a[k],b[k],[...path,k]))}if(Array.isArray(a)&&Array.isArray(b)&&[...a,...b].every(x=>x&&typeof x.id==='string')){const left=new Map(a.map(x=>[x.id,x])),right=new Map(b.map(x=>[x.id,x]));return [...new Set([...left.keys(),...right.keys()])].flatMap(k=>diff(left.get(k),right.get(k),[...path,{id:k}]))}return [{path,before:a,after:b}]}
-function apply(body,changes,reverse=false){const out=clone(body);for(const c of changes){let parent=out;for(const k of c.path.slice(0,-1)){parent=typeof k==='object'?parent?.find(x=>x.id===k.id):parent?.[k];if(parent==null)throw Error('Объект изменён другим участником')}const k=c.path.at(-1),idx=typeof k==='object'?parent.findIndex(x=>x.id===k.id):k;const current=parent[idx],from=reverse?c.after:c.before,to=reverse?c.before:c.after;if(!equal(current,from))throw Error('Конфликт: объект уже изменён другим участником');if(typeof k==='object'){if(to===undefined)parent.splice(idx,1);else if(idx<0)parent.push(clone(to));else parent[idx]=clone(to)}else if(to===undefined)delete parent[idx];else parent[idx]=clone(to)}return out}
-async function readState(){const r=await fetch(B+'/api/state');if(!r.ok)throw Error('Ошибка загрузки');return r.json()}
-function redraw(){refreshLayerMenu();if(selected&&!picked().some(o=>o.id===selected))clearSelection();render();tools()}
-function save(record=true){if(currentDungeon)return saveDungeon(record);const changes=diff(baseline,state);if(!changes.length)return queue;baseline=clone(state);pending++;status('Сохранение…','busy');queue=queue.then(async()=>{if(failed)return;for(let i=0;i<5;i++){const remote=await readState(),body=apply(remote.body,changes);const r=await fetch(B+'/api/state',{method:'PUT',headers:{'Content-Type':'application/json','X-Map-Write':'1'},body:JSON.stringify({rev:remote.rev,body})});if(r.status===409)continue;if(!r.ok)throw Error('Ошибка сохранения');rev=(await r.json()).rev;if(record){undoStack.push(changes);redoStack=[]}return}throw Error('Слишком много одновременных изменений')}).catch(e=>{failed=true;status(e.message,'error');const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([JSON.stringify(state)],{type:'application/json'}));a.download='map-recovery.json';a.click();redraw()}).finally(()=>{pending--;if(!pending&&!failed){status('Изменения сохранены','ok');needsRefresh=true;checkRevisions({world:rev})}updateHistoryButtons()});return queue}
+const equal=(a,b)=>a===b||JSON.stringify(a)===JSON.stringify(b);
+function diff(a,b,path=[]){
+ if(equal(a,b))return [];
+ if(path.length===1&&path[0]==='factionInitiative')return [{path,before:a,after:b}];
+ if(a&&b&&typeof a==='object'&&typeof b==='object'&&!Array.isArray(a)&&!Array.isArray(b)){
+  return [...new Set([...Object.keys(a),...Object.keys(b)])].flatMap(k=>diff(a[k],b[k],[...path,k]));
+ }
+ if(Array.isArray(a)&&Array.isArray(b)&&[...a,...b].every(x=>x&&typeof x.id==='string')){
+  const left=new Map(a.map(x=>[x.id,x])),right=new Map(b.map(x=>[x.id,x]));
+  if(left.size!==a.length||right.size!==b.length)return [{path,before:a,after:b}];
+  const changes=[...new Set([...left.keys(),...right.keys()])].flatMap(k=>diff(left.get(k),right.get(k),[...path,{id:k}]));
+  // Appending is implicit. Preserve explicit stacking and positions on undo.
+  const before=[...left.keys()],after=[...right.keys()];
+  const appended=(x,y)=>[...x.keys()].filter(k=>y.has(k)).concat([...y.keys()].filter(k=>!x.has(k)));
+  if(!currentDungeon&&(!equal(appended(left,right),after)||!equal(appended(right,left),before))){
+   changes.push({path:[...path,{order:true}],before,after});
+  }
+  return changes;
+ }
+ return [{path,before:a,after:b}];
+}
+function sameValue(a,b){
+ if(a===b)return true;
+ if(!a||!b||typeof a!=='object'||typeof b!=='object'||Array.isArray(a)!==Array.isArray(b))return false;
+ const keys=Object.keys(a);
+ return keys.length===Object.keys(b).length&&keys.every(k=>Object.hasOwn(b,k)&&sameValue(a[k],b[k]));
+}
+// Copy just the containers on changed paths. The original stays intact on conflict.
+function apply(body,changes,reverse=false,committed=false){
+ const out={...body},copies=new WeakSet();
+ for(const c of changes){
+  let parent=out;
+  if(c.path.some(k=>['__proto__','constructor','prototype'].includes(k)))throw Error('Недопустимое поле');
+  for(const key of c.path.slice(0,-1)){
+   const index=typeof key==='object'?parent.findIndex(x=>x.id===key.id):key;
+   let child=parent[index];
+   if(child==null)throw Error('Объект изменён другим участником');
+   if(!copies.has(child)){
+    child=Array.isArray(child)?child.slice():{...child};
+    parent[index]=child;copies.add(child);
+   }
+   parent=child;
+  }
+  const key=c.path.at(-1),byID=typeof key==='object';
+  if(key.order===true){
+   if(!committed){
+    const original=c.path.slice(0,-1).reduce((p,k)=>typeof k==='object'?p.find(x=>x.id===k.id):p[k],body);
+    if(!equal(original.map(x=>x.id),reverse?c.after:c.before))throw Error('Другой участник изменил порядок объектов');
+   }
+   const order=reverse?c.before:c.after,items=new Map(parent.map(x=>[x.id,x]));
+   if(order.length!==parent.length||order.some(k=>!items.has(k)))throw Error('Изменился состав слоя');
+   for(let i=0;i<order.length;i++)parent[i]=items.get(order[i]);
+   continue;
+  }
+  const index=byID?parent.findIndex(x=>x.id===key.id):key;
+  const from=reverse?c.after:c.before,to=reverse?c.before:c.after;
+  if(committed&&byID&&(index<0)===(to===undefined))throw Error('Нужна полная сверка карты');
+  if(!committed&&!sameValue(parent[index],from))throw Error('Конфликт: объект уже изменён другим участником');
+  if(to===undefined){
+   if(byID)parent.splice(index,1);
+   else delete parent[index];
+  }else if(byID&&index<0)parent.push(clone(to));
+  else parent[index]=clone(to);
+ }
+ return out;
+}
 
-async function undo(redo=false){if(mode==='view'||history||pending||gesture||failed||$('dialog').open)return;const src=redo?redoStack:undoStack,dst=redo?undoStack:redoStack,c=src.at(-1);if(!gameHistoryAllowed(c))return;closeMapTip();try{if(currentDungeon)currentDungeon=apply(currentDungeon,c,!redo);else state=apply(state,c,!redo);clearSelection();src.pop();dst.push(c);redraw();await save(false)}catch(e){status(e.message,'error')}}
+// Gesture edits touch only known objects. Multi-section operations still use diff.
+function objectChanges(base,items){
+ const path=mode==='exp'?['draft','objects']:['objects'];
+ const previous=mode==='exp'?base.draft.objects:base.objects;
+ const byID=items.length>1?new Map(previous.map(o=>[o.id,o])):null;
+ return items.flatMap(o=>{
+  const old=byID?byID.get(o.id):previous.find(x=>x.id===o.id);
+  return diff(old,o,[...path,{id:o.id}]);
+ });
+}
+function saveObjects(items){
+ if(currentDungeon)return saveDungeon(true,dungeonBase?items:null);
+ return save(true,objectChanges(baseline,items));
+}
+
+// Keep older actions as browser-managed blobs, without dropping undo depth.
+function pushAction(stack,action){
+ stack.push(action);
+ let bytes=0;
+ for(let i=stack.length-1;i>=0;i--){
+  const item=stack[i];
+  if(item.blob)break;
+  item.bytes??=2*JSON.stringify(item).length;
+  bytes+=item.bytes;
+  if(stack.length-i>50||bytes>12*1024*1024){
+   stack[i]={play:item.play,blob:new Blob([JSON.stringify(item)])};
+  }
+ }
+}
+function redraw(){refreshLayerMenu();if(selected&&!picked().some(o=>o.id===selected))clearSelection();render();tools()}
+async function readState(since,base){
+ const data=await mapJSON('state'+(since===undefined?'':'?since='+since));
+ if(data.body||!base)return data;
+ try{
+  if(data.batches.length!==data.rev-since)throw Error();
+  for(const batch of data.batches)base=apply(base,batch.changes,false,true);
+  return {rev:data.rev,body:base};
+ }catch{return readState()}
+}
+
+async function readDungeonChanges(){
+ const url='dungeons'+queryID(),from=dungeonRev,base=currentDungeon;
+ const data=await mapJSON(url+'&since='+from);
+ if(data.body)return data;
+ try{
+  if(!data.batches.length||data.batches.length!==data.rev-from)throw Error();
+  const body=clone(base);
+  for(const batch of data.batches)applyDraft(body,batch.changes,false);
+  return {body,rev:data.rev,bytes:data.batches.at(-1).bytes};
+ }catch{return mapJSON(url)}
+}
+
+// One durable outbox per editing tab. Keep the exact revision and token of
+// the in-flight prefix until its acknowledgement is committed locally.
+const worldKey=id(),worldActions=[];
+let worldFlight=null,worldDisk=Promise.resolve(),worldDB,worldWriting=false;
+function worldStore(fn){
+ worldDB??=openDraftDB('opentablemap-world');
+ return draftOperation(fn,worldDB);
+}
+function persistWorld(){
+ const draft=worldActions.length?{key:worldKey,flight:worldFlight,actions:worldActions.slice()}:null;
+ worldDisk=worldDisk.then(()=>worldStore(s=>draft?s.put(draft):s.delete(worldKey))).catch(()=>{
+  status('Локальное сохранение недоступно. Не закрывайте вкладку.','error');
+ });
+ return worldDisk;
+}
+function downloadWorld(data){
+ const link=document.createElement('a');
+ link.href=URL.createObjectURL(new Blob([JSON.stringify(data)],{type:'application/json'}));
+ link.download='map-recovery.json';link.click();setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+}
+let worldDraftKeys=[];
+async function listWorldDrafts(){
+ if(!navigator.locks)return;
+ const keys=await worldStore(s=>s.getAllKeys());
+ if(!keys.length)return;
+ const {held}=await navigator.locks.query();
+ worldDraftKeys=keys.filter(k=>k!==worldKey&&!held.some(l=>l.name===k));
+ if(mode==='edit'&&!busy())tools();
+}
+async function recoverWorld(key,discard=false){
+ if(busy()||mode!=='edit')return;
+ pending++;updateHistoryButtons();
+ try{
+  await navigator.locks.request(key,{ifAvailable:true},async lock=>{
+   if(!lock)return;
+   const draft=await worldStore(s=>s.get(key));
+   if(!draft)return;
+   if(discard){
+    if(confirm('Удалить локальную копию правок карты мира?'))await worldStore(s=>s.delete(key));
+    return;
+   }
+   const {flight,actions}=draft;
+   if(flight){
+    const data=await readState(flight.rev);
+    if(data.batches?.[0]?.token===flight.token)actions.splice(0,flight.count);
+    else if(data.rev!==flight.rev&&!data.batches){
+     downloadWorld(draft);
+     throw Error('Нет подтверждения записи. Сверьте скачанные правки с картой.');
+    }
+   }
+   if(actions.length){
+    const body=actions.reduce((b,a)=>apply(b,a.changes),baseline);
+    state=clone(body);baseline=body;
+    worldActions.push(...actions);
+    await startWorldSave();
+   }
+   if(!failed)await worldStore(s=>s.delete(key));
+  });
+ }catch(e){status(e.message,'error')}
+ finally{
+  pending--;worldDraftKeys=[];redraw();listWorldDrafts().catch(()=>{});scheduleCheck();
+ }
+}
+window.addEventListener('beforeunload',event=>{
+ if(worldActions.length){event.preventDefault();event.returnValue=true}
+});
+
+function save(record=true,patch){
+ if(currentDungeon)return saveDungeon(record);
+ if(failed)return queue;
+ const changes=clone(patch??diff(baseline,state));
+ if(!changes.length)return queue;
+ baseline=patch?apply(baseline,changes):clone(state);
+ worldActions.push({changes,record});
+ if(worldWriting){persistWorld();return queue}
+ return startWorldSave();
+}
+function startWorldSave(){
+ worldWriting=true;pending++;status('Сохранение…','busy');
+ queue=Promise.resolve().then(flushWorld).catch(e=>{
+  failed=true;status(e instanceof TypeError?'Нет связи. Локальные правки сохранены в резервной копии.':e.message,'error');downloadWorld(state);redraw();
+ }).finally(()=>{
+  pending--;worldWriting=false;
+  if(!failed){
+   if(worldActions.length)startWorldSave();
+   else{status('Изменения сохранены','ok');if(stream)checkRevisions({world:rev})}
+  }
+  updateHistoryButtons();
+ });
+ return queue;
+}
+async function flushWorld(){
+ let remote;
+ if(needsRefresh){
+  await persistWorld();
+  remote=await readState();
+ }
+ while(worldActions.length){
+  const actions=worldActions.slice(),count=actions.length;
+  let merged;
+  const changes=[];
+  for(const action of actions)for(const {path,after} of action.changes){
+   // Only collapse adjacent writes to one field. Keep structural edits in order.
+   if(typeof path.at(-1)==='string'&&equal(changes.at(-1)?.path,path))changes.pop();
+   changes.push({path,after});
+  }
+  let uncertain=false;
+  for(let attempt=0;;attempt++){
+   if(attempt===5)throw Error('Слишком много одновременных изменений');
+   // Recheck each action against the actual server state after a conflict.
+   merged=remote&&actions.reduce((b,a)=>apply(b,a.changes),remote.body);
+   const from=remote?.rev??rev;
+   if(!uncertain)worldFlight={token:id(),rev:from,count};
+   await persistWorld();
+   let response;
+   try{
+    response=await fetch(B+'/api/state',{method:'PATCH',headers:{'Content-Type':'application/json','X-Map-Write':'1'},
+     body:JSON.stringify({rev:from,token:worldFlight.token,changes}),signal:AbortSignal.timeout(20000)});
+    if(response.ok&&(await response.json()).rev===from+1)break;
+    if(response.status>=500||response.ok)uncertain=true;
+   }catch{uncertain=true}
+   if(uncertain){
+    // Retry only the same revision and token. A late commit can still win the race.
+    const check=await readState(from);
+    if(check.batches?.[0]?.token===worldFlight.token)break;
+    if(check.rev===from)continue;
+    throw Error('Нет подтверждения записи. Сверьте локальную копию с картой.');
+   }
+   if(response.status!==409)throw Error('Ошибка сохранения карты');
+   remote=await readState();needsRefresh=true;
+  }
+  rev=worldFlight.rev+1;
+  if(remote)remote={rev,body:merged};
+  for(const a of actions)if(a.record){pushAction(undoStack,a.changes);redoStack=[]}
+  worldActions.splice(0,count);worldFlight=null;
+  await persistWorld();
+ }
+}
+
+async function undo(redo=false){
+ if(mode==='view'||history||pending||gesture||failed||$('dialog').open)return;
+ const src=redo?redoStack:undoStack,dst=redo?undoStack:redoStack,item=src.at(-1);
+ if(!gameHistoryAllowed(item))return;
+ try{
+  let changes=item;
+  if(item.blob){
+   pending++;updateHistoryButtons();
+   try{changes=JSON.parse(await item.blob.text());changes.play=item.play}
+   finally{pending--;updateHistoryButtons()}
+   if(src!==(redo?redoStack:undoStack)||src.at(-1)!==item||pending||gesture||failed||history||$('dialog').open||!gameHistoryAllowed(item))return;
+  }
+  closeMapTip();
+  if(currentDungeon)currentDungeon=apply(currentDungeon,changes,!redo);
+  else state=apply(state,changes,!redo);
+  clearSelection();src.pop();pushAction(dst,changes);redraw();
+  if(currentDungeon)await saveDungeon(false);
+  else await save(false,redo?changes:changes.map(({path,before,after})=>({path,before:after,after:before})));
+ }catch(e){status(e.message,'error')}
+}
 document.addEventListener('keydown',e=>{if(e.target.closest('input,textarea,select,[contenteditable],.floating-rule')||$('dialog').open)return;if((e.metaKey||e.ctrlKey)&&['z','y'].includes(e.key.toLowerCase())){e.preventDefault();undo(e.shiftKey||e.key.toLowerCase()==='y')}});
 document.addEventListener('keydown',e=>{if(e.target.closest('input,textarea,select,[contenteditable],.floating-rule')||$('dialog').open||history||mode==='view'||!state||!target())return;const k=e.key.toLowerCase();if((e.metaKey||e.ctrlKey)&&k==='g'){e.preventDefault();groupAction(e.shiftKey)}else if(k==='escape'&&$('tip').hidden){clearSelection();redraw()}else if(k==='delete'||k==='backspace'){e.preventDefault();deletePicked()}});
 async function editText(o){const v=await ask('Изменить подпись',[['text','Текст','textarea',o.text]]);if(v){o.text=v.text;save();redraw()}}
@@ -58,15 +358,27 @@ async function mapJSON(path){
 function busy(){
  return failed||pending||edits.length||gesture||alignment||$('dialog').open||$('inspector').querySelector('input:focus,textarea:focus,select:focus,.font-picker[open]')||panel.querySelector('input:focus,textarea:focus,select:focus,.font-picker[open]');
 }
+let deferredRedraw=false,recheck=false;
+function redrawRemote(draw=redraw){
+ if(document.hidden){deferredRedraw=true;return}
+ draw();
+}
+document.addEventListener('visibilitychange',()=>{
+ if(document.hidden||!stream)return;
+ if(deferredRedraw&&!busy()){deferredRedraw=false;redraw()}
+ checkRevisions();
+});
 function scheduleCheck(){
- clearTimeout(checkTimer);
+ if(checkTimer)return;
  checkTimer=setTimeout(()=>{checkTimer=null;checkRevisions()},streamOnline?750:backoff);
  if(!streamOnline)backoff=Math.min(30000,backoff*2);
 }
 async function checkRevisions(snapshot){
  const source=stream;
  if(failed)return;
- if(refreshing||busy()){scheduleCheck();return}
+ if(refreshing){recheck=true;return}
+ if(busy()){scheduleCheck();return}
+ if(deferredRedraw&&!document.hidden){deferredRedraw=false;redraw()}
  refreshing=true;
  try{
   const v=snapshot||await mapJSON('revisions'+queryID());
@@ -81,27 +393,33 @@ async function checkRevisions(snapshot){
     showDeletedDungeon();return;
    }
    if(dungeonId&&v.id===dungeonId&&v.rev>dungeonRev){
-    const data=await mapJSON('dungeons'+queryID());
+    const data=await readDungeonChanges();
     if(source!==stream||busy()||data.rev<=dungeonRev){scheduleCheck();return}
     currentDungeon=data.body;dungeonBase=clone(data.body);dungeonRev=data.rev;dungeonBytes=data.bytes;closeMapTip();
-    undoStack=[];redoStack=[];redraw();
+    undoStack=[];redoStack=[];redrawRemote();
    }else if(!dungeonId&&catalogRev!==v.catalog){
     const list=await mapJSON('dungeons');
     if(source!==stream||busy()){scheduleCheck();return}
-    dungeonList=list;catalogRev=v.catalog;tools();
+    dungeonList=list;catalogRev=v.catalog;redrawRemote(tools);
    }
   }else if(v.world>rev||needsRefresh){
-   const data=await readState();
+   const data=needsRefresh?await readState():await readState(rev,baseline);
    if(source!==stream||busy()||data.rev<rev){scheduleCheck();return}
-   state=data.body;baseline=clone(state);rev=data.rev;needsRefresh=false;redraw();
+   state=data.body;baseline=clone(state);rev=data.rev;needsRefresh=false;redrawRemote();
    status('Все изменения сохранены','ok');
   }
+  // HTTP errors (e.g. 502 during a restart) can stop native retries.
+  if(source.readyState===EventSource.CLOSED)connect();
   connection(streamOnline?'Онлайн':'Опрос сервера',streamOnline?'ok':'neutral');
  }catch(e){connection('Нет ответа сервера','error');scheduleCheck()}
- finally{refreshing=false;if(!streamOnline&&source===stream&&!checkTimer)scheduleCheck()}
+ finally{
+  refreshing=false;
+  if(recheck){recheck=false;checkRevisions()}
+  else if(!streamOnline&&source===stream)scheduleCheck();
+ }
 }
 function connect(){
- stream?.close();clearTimeout(checkTimer);checkTimer=null;backoff=2000;
+ stream?.close();clearTimeout(checkTimer);checkTimer=null;
  const source=stream=new EventSource(B+'/api/events'+queryID());
  streamOnline=false;
  source.onopen=()=>{if(source===stream){clearTimeout(checkTimer);checkTimer=null;streamOnline=true;backoff=2000;connection('Онлайн','ok')}};
@@ -109,11 +427,12 @@ function connect(){
  source.onerror=()=>{
   if(source!==stream)return;
   streamOnline=false;connection('Переподключение…','busy');
-  if(!checkTimer)scheduleCheck();
+  scheduleCheck();
  };
 }
 function activeDungeon(){return currentDungeon}
 function selectDungeon(d=null,version=0,bytes=0){
+ for(const image of textureImages.values())image.onload=null;
  textureImages.clear();
  dungeonBytes=bytes;
  cardFocus=null;roomSearch='';stampPreview=null;
@@ -126,7 +445,8 @@ async function openDungeon(key){
  if(pending||failed)return;
  pending++;
  try{
-  const data=await mapJSON('dungeons?id='+encodeURIComponent(key));
+  const [data]=await Promise.all([mapJSON('dungeons?id='+encodeURIComponent(key)),loadDungeonAssets()]);
+  await prepareFonts(data.body.objects);
   selectDungeon(data.body,data.rev,data.bytes);redraw();
  }catch(e){status(e.message,'error')}
  finally{pending--;updateHistoryButtons()}
@@ -150,7 +470,7 @@ function showDescription(container,value,event){
   if(event)positionTip(event);
  }).catch(e=>container.textContent=e.message);
 }
-function dungeonChanges(){
+function dungeonChanges(items){
  const parts=[],d=currentDungeon;
  function add(kind,key,body,old){
   if(equal(body,old))return;
@@ -166,6 +486,11 @@ function dungeonChanges(){
    if(kind==='meta')d.description=owner.description;
   }
   if(!equal(body,old))parts.push(change);
+ }
+ if(items){
+  const old=new Map(dungeonBase.objects.map(o=>[o.id,o]));
+  for(const item of items)add('objects',item.id,item,old.get(item.id));
+  return clone(parts);
  }
  const meta=({objects,types,geometry,rooms,...fields})=>fields;
  add('meta',d.id,meta(d),dungeonBase&&meta(dungeonBase));
@@ -185,9 +510,9 @@ function stopDungeonSave(message){
  dungeonRecovery={link,message};redraw();
 }
 
-function transform(){drawFloor();world.setAttribute('transform',`translate(${tx} ${ty}) scale(${zoom})`);$('zoom-value').textContent=Math.round(zoom*100)+'%'}
-function zoomAt(factor,x,y){fitBoard=false;const px=(x-tx)/zoom,py=(y-ty)/zoom;zoom=Math.max(.02,Math.min(20,zoom*factor));tx=x-px*zoom;ty=y-py*zoom;$('tip').hidden=true;transform();if(state)render()}
-function fit(){fitBoard=true;zoom=Math.min(svg.clientWidth/W,svg.clientHeight/H);tx=(svg.clientWidth-W*zoom)/2;ty=(svg.clientHeight-H*zoom)/2;transform();if(state)render()}
+function transform(){requestRender();drawFloor();world.setAttribute('transform',`translate(${tx} ${ty}) scale(${zoom})`);$('zoom-value').textContent=Math.round(zoom*100)+'%'}
+function zoomAt(factor,x,y){fitBoard=false;const px=(x-tx)/zoom,py=(y-ty)/zoom;zoom=Math.max(.02,Math.min(20,zoom*factor));tx=x-px*zoom;ty=y-py*zoom;$('tip').hidden=true;transform()}
+function fit(){fitBoard=true;zoom=Math.min(svg.clientWidth/W,svg.clientHeight/H);tx=(svg.clientWidth-W*zoom)/2;ty=(svg.clientHeight-H*zoom)/2;transform()}
 function point(e){const r=svg.getBoundingClientRect();return [(e.clientX-r.left-tx)/zoom,(e.clientY-r.top-ty)/zoom]}
 function objects(){if(mode==='dungeon')return activeDungeon()?.objects||[];return [...state.objects.filter(o=>!history||!history.objects.some(h=>h.id===o.id)),...(mode==='exp'&&state.draft&&!history?state.draft.objects:[]),...(history?history.objects:[])]}
 function target(){return mode==='dungeon'?activeDungeon()?.objects:mode==='exp'?state.draft?.objects:state.objects}
@@ -195,17 +520,133 @@ function editable(o){return !history&&(mode==='dungeon'&&dungeonMode==='edit'&&c
 let multi=new Set();
 function members(o){return o.groupId?target().filter(x=>editable(x)&&x.groupId===o.groupId&&['text','icon'].includes(x.kind)):[o]}
 function duplicateObjects(items){const groups=new Map();return items.map(o=>{const n=clone(o);n.id=id();if(n.party)delete n.party;delete n.link;if(o.groupId){if(!groups.has(o.groupId))groups.set(o.groupId,id());n.groupId=groups.get(o.groupId)}return n})}
-function picked(){return target()?.filter(o=>editable(o)&&visible(o)&&(multi.has(o.id)||o.id===selected))||[]}
+function picked(){return target()?.filter(o=>(multi.has(o.id)||o.id===selected)&&visible(o)&&editable(o))||[]}
 function clearSelection(){selected=null;multi.clear()}
 function groupAction(split=false){if(history||mode==='view'||!target()||gesture||failed)return;const a=picked();if(!a.length||a.some(o=>o.party||!['text','icon'].includes(o.kind)))return;const all=[...new Set(a.flatMap(members))];if(!split&&all.length<2)return;const key=id();for(const o of all){if(split)delete o.groupId;else o.groupId=key}multi=new Set(all.map(o=>o.id));selected=all.find(visible)?.id||null;save();redraw()}
 function deletePicked(){if(history||mode==='view'||!target()||gesture||failed)return;const ids=new Set(picked().flatMap(members).map(o=>o.id));const a=target();for(let i=a.length-1;i>=0;i--)if(ids.has(a[i].id))a.splice(i,1);clearSelection();save();redraw()}
 function editingTypes(){return mode==='edit'||mode==='dungeon'&&dungeonMode==='edit'}
 function mapTypes(){return mode==='dungeon'?activeDungeon()?.types||[]:state.types||[]}
+// SVG order is also hit-test order. Keep the selection inside its object's group.
+const objectNodes=new Map();
+let renderFrame=0,frameGesture=null;
+function requestRender(active=null){
+ if(renderFrame){
+  if(active!==frameGesture)frameGesture=null;
+  return;
+ }
+ frameGesture=active;
+ renderFrame=requestAnimationFrame(()=>{
+  renderFrame=0;
+  const g=frameGesture;
+  frameGesture=null;
+  if(g&&g===gesture){
+   // During a drag the rest of the scene and its hit-test order stay intact.
+   const items=g.items||[g];
+   if(items.every(({o})=>objectNodes.get(o.id)?.g.isConnected)){
+    for(const {o} of items)updateObject(o,objectNodes.get(o.id),null);
+    return;
+   }
+  }
+  render();
+ });
+}
+function shapeFields(o){
+ switch(o.kind){
+  case 'text':return [o.kind,o.x,o.y,o.size,o.color,o.font,o.text];
+  case 'icon':return [o.kind,o.x,o.y,o.size,o.color,o.path,o.rotation,o.mirror,assets?.versions[o.path]];
+  case 'hex':return [o.kind,o.x,o.y,o.w,o.h,mode==='dungeon',editingTypes(),tool==='hex',mapTypes().find(t=>t.id===o.type)?.name];
+  default:return [o.kind,o.color,o.size,o.points,o.points?.length,o.points?.at(-1)];
+ }
+}
+function outside(o,entry,view){
+ // Measure actual multiline text only after fonts settle. Keep uncertain bounds.
+ const pad=2/zoom;
+ let left=o.x,right=o.x,top=o.y,bottom=o.y,margin=pad;
+ if(o.kind==='icon'){
+  if(!assets?.versions[o.path])return false;
+  margin+=o.size*Math.SQRT1_2;
+ }else if(o.kind==='hex'&&tool!=='hex'){
+  left-=o.w/2;right+=o.w/2;top-=o.h/2;bottom+=o.h/2;
+ }else if(o.kind==='stroke'||o.kind==='arrow'){
+  if(!entry.bounds){
+   left=top=Infinity;right=bottom=-Infinity;
+   for(const [x,y] of o.points){left=Math.min(left,x);right=Math.max(right,x);top=Math.min(top,y);bottom=Math.max(bottom,y)}
+   entry.bounds={left,right,top,bottom};
+  }
+  ({left,right,top,bottom}=entry.bounds);
+  margin+=o.kind==='arrow'?Math.max(12,o.size*4):o.size/2;
+ }else{
+  if(o.kind!=='text'||document.fonts.status!=='loaded')return false;
+  if(left>=view.left&&left<=view.right&&top>=view.top&&top<=view.bottom)return false;
+  if(!entry.bounds){
+   if(entry.dirty||!entry.g.isConnected)return false;
+   const box=entry.g.getBBox();
+   if(!box.height)return false;
+   entry.bounds={left:box.x,right:box.x+box.width,top:box.y,bottom:box.y+box.height};
+  }
+  ({left,right,top,bottom}=entry.bounds);
+  margin+=o.size+1;
+ }
+ return right+margin<view.left||left-margin>view.right||bottom+margin<view.top||top-margin>view.bottom;
+}
+document.fonts.addEventListener('loadingdone',()=>{
+ for(const entry of objectNodes.values())if(entry.fields[0]==='text'){entry.bounds=null;entry.selection=null}
+ requestRender();
+});
 function render(){
- layer.replaceChildren();if(!state)return;
- const defs=el('defs',{},layer);
- for(const o of objects().filter(visible).sort((a,b)=>(a.kind==='hex'?0:a.scope==='faction'?2:1)-(b.kind==='hex'?0:b.scope==='faction'?2:1))){
-  const g=el('g',{'data-id':o.id},layer);
+ if(renderFrame){cancelAnimationFrame(renderFrame);renderFrame=0;frameGesture=null}
+ if(!state)return;
+ const view={left:-tx/zoom,top:-ty/zoom,right:(svg.clientWidth-tx)/zoom,bottom:(svg.clientHeight-ty)/zoom};
+ const order=o=>o.kind==='hex'?0:o.scope==='faction'?2:1;
+ const items=objects().filter(visible).sort((a,b)=>order(a)-order(b));
+ const live=new Set(items.map(o=>o.id));
+ for(const [key,entry] of objectNodes)if(!live.has(key)){entry.g.remove();objectNodes.delete(key)}
+ $('stamp-preview')?.remove();
+ let cursor=layer.firstChild;
+ for(const o of items){
+  let entry=objectNodes.get(o.id);
+  if(!entry){
+   entry={g:el('g',{'data-id':o.id})};
+   objectNodes.set(o.id,entry);
+  }
+  const {g}=entry;
+  if(!updateObject(o,entry,view,cursor)){
+   if(cursor===g)cursor=g.nextSibling;
+   g.remove();continue;
+  }
+  cursor=g.nextSibling;
+ }
+ drawStamp();
+}
+function updateObject(o,entry,view,cursor){
+  const {g}=entry,fields=shapeFields(o);
+  if(!entry.fields||fields.some((v,i)=>entry.fields[i]!==v)){
+   // A fresh server snapshot can contain the very same polyline.
+   const old=entry.fields;
+   const sameLine=(o.kind==='stroke'||o.kind==='arrow')&&old&&fields[0]===old[0]&&fields[1]===old[1]&&fields[2]===old[2]&&
+    o.points!==old[3]&&o.points.length===old[4]&&o.points.every(([x,y],i)=>x===old[3][i][0]&&y===old[3][i][1]);
+   entry.fields=fields;
+   if(!sameLine){entry.bounds=null;entry.dirty=true}
+  }
+  const active=(selected===o.id||multi.has(o.id))&&editable(o);
+  if(view){
+   if(!active&&outside(o,entry,view))return false;
+   if(cursor!==g)layer.insertBefore(g,cursor);
+  }
+  if(entry.dirty){
+   g.replaceChildren();g.removeAttribute('transform');
+   drawObject(o,g);
+   entry.dirty=false;entry.selection=null;entry.overlay=null;
+  }
+  const selection=active?zoom+':'+(selected===o.id&&tool==='select'):'';
+  if(entry.selection!==selection){
+   entry.overlay?.remove();
+   entry.overlay=active?drawSelection(o,g):null;
+   entry.selection=selection;
+  }
+  return true;
+}
+function drawObject(o,g){
   if(o.kind==='hex'){
    const w=o.w/2,h=o.h/2,show=editingTypes(),attrs={fill:show?'#86b7a233':'transparent',stroke:show?'#538c78':'none','stroke-width':1.5,'vector-effect':'non-scaling-stroke'};
    if(mode==='dungeon')el('rect',{x:o.x-w,y:o.y-h,width:o.w,height:o.h,...attrs},g);else el('polygon',{points:[[-w,0],[-w/2,-h],[w/2,-h],[w,0],[w/2,h],[-w/2,h]].map(([x,y])=>`${x+o.x},${y+o.y}`).join(' '),...attrs},g);
@@ -226,7 +667,7 @@ function render(){
     let parent=g;
     if(o.color){
      const maskId='icon-mask-'+o.id;
-     parent=el('mask',{id:maskId,maskUnits:'userSpaceOnUse',...box},defs);
+     parent=el('mask',{id:maskId,maskUnits:'userSpaceOnUse',...box},el('defs',{},g));
      parent.style.maskType='alpha';
      el('rect',{...box,fill:o.color,mask:`url(#${maskId})`},g);
     }
@@ -234,12 +675,12 @@ function render(){
    }
    el('rect',{...box,fill:'transparent'},g);
   }else if(o.kind==='arrow'){const [a,b]=o.points;const dx=b[0]-a[0],dy=b[1]-a[1],len=Math.hypot(dx,dy);if(len>0){const u=dx/len,v=dy/len,h=Math.min(len*.8,Math.max(o.size*4,12)),w=h*.42;el('line',{x1:a[0],y1:a[1],x2:b[0]-u*h*.65,y2:b[1]-v*h*.65,stroke:o.color,'stroke-width':o.size,'stroke-linecap':'round'},g);el('polygon',{points:[b,[b[0]-u*h-v*w,b[1]-v*h+u*w],[b[0]-u*h+v*w,b[1]-v*h-u*w]].map(p=>p.join(',')).join(' '),fill:o.color},g)}}else if(o.kind==='stroke')el('polyline',{points:o.points.map(p=>p.join(',')).join(' '),fill:'none',stroke:o.color,'stroke-width':o.size,'stroke-linecap':'round','stroke-linejoin':'round'},g);
-  if((selected===o.id||multi.has(o.id))&&editable(o)){
-   const b=g.getBBox(),pad=3/zoom;el('rect',{x:b.x-pad,y:b.y-pad,width:b.width+2*pad,height:b.height+2*pad,fill:'none',stroke:'#2878c6','stroke-width':1.5,'vector-effect':'non-scaling-stroke','pointer-events':'none'},g);
-   if(o.kind==='icon'&&selected===o.id&&tool==='select')for(const [sx,sy] of [[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1]]){const r=4.5/zoom;el('rect',{x:o.x+sx*o.size/2-r,y:o.y+sy*o.size/2-r,width:r*2,height:r*2,fill:'white',stroke:'#2878c6','stroke-width':1.5,'vector-effect':'non-scaling-stroke','data-resize':`${sx},${sy}`,class:'resize-handle'},g)}
-  }
  }
- drawStamp();
+function drawSelection(o,g){
+ const b=g.getBBox(),pad=3/zoom,overlay=el('g',{},g);
+ el('rect',{x:b.x-pad,y:b.y-pad,width:b.width+2*pad,height:b.height+2*pad,fill:'none',stroke:'#2878c6','stroke-width':1.5,'vector-effect':'non-scaling-stroke','pointer-events':'none'},overlay);
+   if(o.kind==='icon'&&selected===o.id&&tool==='select')for(const [sx,sy] of [[-1,-1],[0,-1],[1,-1],[-1,0],[1,0],[-1,1],[0,1],[1,1]]){const r=4.5/zoom;el('rect',{x:o.x+sx*o.size/2-r,y:o.y+sy*o.size/2-r,width:r*2,height:r*2,fill:'white',stroke:'#2878c6','stroke-width':1.5,'vector-effect':'non-scaling-stroke','data-resize':`${sx},${sy}`,class:'resize-handle'},overlay)}
+ return overlay;
 }
 function button(label,fn,parent=panel){const b=document.createElement('button');b.type='button';b.textContent=label;b.onclick=fn;parent.append(b);return b}
 function node(tag,parent,cls,text){const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;parent.append(n);return n}
@@ -251,7 +692,7 @@ let iconFolder='',iconSearch='',searchScope='folder',iconScroll=0;
 function select(label,values,fn,parent=panel){const l=node('label',parent,'field');node('span',l,'field-label',label);const s=node('select',l);for(const [v,t] of values){const o=node('option',s,'',t);o.value=v}s.onchange=()=>fn(s.value);return s}
 function colorField(label,value,fn,parent=panel){const l=node('label',parent,'color-field');node('span',l,'field-label',label);const wrap=node('span',l,'color-control');const i=node('input',wrap);i.type='color';i.value=/^#[0-9a-f]{6}$/i.test(value||'')?value:'#222222';const sample=node('span',wrap,'color-swatch');const code=node('span',wrap,'color-code');const update=()=>{sample.style.background=i.value;code.textContent=i.value.toUpperCase()};update();if(!value){sample.style.background='repeating-linear-gradient(135deg,#ddd 0 5px,#fff 5px 10px)';code.textContent='Исходный цвет'}i.oninput=update;i.onchange=()=>{update();fn(i.value)};return i}
 const fontId=p=>'mapfont'+Array.from(p).map(c=>c.codePointAt(0).toString(16)).join('_');
-function fontPicker(value,fn,parent){const l=node('div',parent,'field');node('span',l,'field-label','Шрифт');const d=node('details',l,'font-picker');const summary=node('summary',d,'font-sample','несколько? один!');summary.style.fontFamily=value||'sans-serif';const list=node('div',d,'font-options');for(const [f,name] of [['sans-serif','Системный'],...assets.fonts.map(p=>[fontId(p),p.split('/').pop().replace(/\.[^.]+$/,'')])]){const b=button('',()=>{d.open=false;summary.style.fontFamily=f;for(const opt of list.children)opt.classList.toggle('active',opt===b);fn(f)},list);const sample=node('span',b,'font-sample','несколько? один!');sample.style.fontFamily=f;node('small',b,'',name);b.classList.toggle('active',f===value)}}
+function fontPicker(value,fn,parent){prepareFonts();const l=node('div',parent,'field');node('span',l,'field-label','Шрифт');const d=node('details',l,'font-picker');const summary=node('summary',d,'font-sample','несколько? один!');summary.style.fontFamily=value||'sans-serif';const list=node('div',d,'font-options');for(const [f,name] of [['sans-serif','Системный'],...assets.fonts.map(p=>[fontId(p),p.split('/').pop().replace(/\.[^.]+$/,'')])]){const b=button('',()=>{d.open=false;summary.style.fontFamily=f;for(const opt of list.children)opt.classList.toggle('active',opt===b);fn(f)},list);const sample=node('span',b,'font-sample','несколько? один!');sample.style.fontFamily=f;node('small',b,'',name);b.classList.toggle('active',f===value)}}
 const dungeonCategories={architecture:'Архитектура',furniture:'Мебель',decor:'Декорации',monsters:'Монстры',traps:'Ловушки'};
 function assetPreview(path){
  const thumb=path.replace(/^dungeons\//,'dungeons/previews/');
@@ -521,6 +962,15 @@ function showRecovery({link,message}){
 }
 function buildTools(){
  panel.replaceChildren();if(dungeonRecovery){showRecovery(dungeonRecovery);return}if(failed&&!history&&mode!=='view'){const p=sectionBox('Сохранение остановлено');node('p',p,'muted','Обновите страницу после сохранения резервной копии. Редактирование временно отключено.');return}if(history){const p=sectionBox('История экспедиции');button('Закрыть историю',()=>{history=null;render();tools()},p);for(const [k,l] of [['name','Название'],['members','Участники'],['gameDate','Игровая дата'],['realDate','Реальная дата']]){node('strong',p,'field-label',l);node('div',p,'meta-value',history.meta[k]||'—')}showNewDays(history,p,true);showDayLog(history,p);showWeatherLog(history,p);return}if(mode==='view')return;
+ if(mode==='edit'&&worldDraftKeys.length){
+  const box=sectionBox('Локальные правки карты мира');
+  for(const key of worldDraftKeys){
+   const row=node('div',box,'draft-item');
+   button('Восстановить',()=>recoverWorld(key),row);
+   button('Скачать',async()=>downloadWorld(await worldStore(s=>s.get(key))),row);
+   button('Удалить',()=>recoverWorld(key,true),row);
+  }
+ }
  if(mode==='dungeon'){if(!dungeonControls())return;if(!playing()){roomContents();templateTools();constructionTools()}}
  if(mode==='exp'){
   const reminders=sectionBox('Правила и погоня');for(const [k,l] of reminderKinds)button(l,()=>openFloating(k,l),reminders);
@@ -549,6 +999,7 @@ function buildTools(){
  if(playing())options.push(['noteIcon','Иконка с заметкой']);
  for(const [k,l] of options){
   const b=button(l,()=>activateTool(k),grid);
+  if(k==='text')b.onpointerenter=b.onfocus=()=>prepareFonts();
   b.classList.toggle('active',tool===k);b.setAttribute('aria-pressed',String(tool===k));
  }
  if(playing())roomContents();
@@ -634,7 +1085,7 @@ function tooltip(o,e){const t=mapTypes().find(t=>t.id===o.type);if(!t)return;con
 
 document.addEventListener('pointerdown',e=>{if(!e.target.closest('#tip'))$('tip').hidden=true});
 svg.addEventListener('wheel',e=>{e.preventDefault();fitBoard=false;$('tip').hidden=true;if(e.altKey){const r=svg.getBoundingClientRect();zoomAt(Math.exp(-e.deltaY*.002),e.clientX-r.left,e.clientY-r.top);return}else if(e.metaKey||e.ctrlKey)tx-=e.deltaY||e.deltaX;else{ty-=e.deltaY;tx-=e.deltaX}transform()},{passive:false});
-svg.onpointerdown=async e=>{if(gesture||!state||!assets||$('dialog').open||backgroundLoading||mode==='dungeon'&&!activeDungeon()||e.button!==0&&e.button!==1)return;$('tip').hidden=true;const p=point(e),o=objects().find(o=>o.id===e.target.closest('[data-id]')?.dataset.id),can=!failed&&!history&&(mode==='edit'||mode==='faction'||mode==='exp'&&state.draft||mode==='dungeon'&&activeDungeon()&&(dungeonMode==='edit'||['brush','arrow','icon','noteIcon'].includes(tool)));
+svg.onpointerdown=async e=>{if(gesture||!state||!assets||$('dialog').open||backgroundLoading||mode==='dungeon'&&!activeDungeon()||e.button!==0&&e.button!==1)return;$('tip').hidden=true;const p=point(e),hit=e.target.closest('[data-id]')?.dataset.id,o=hit&&objects().find(o=>o.id===hit),can=!failed&&!history&&(mode==='edit'||mode==='faction'||mode==='exp'&&state.draft||mode==='dungeon'&&activeDungeon()&&(dungeonMode==='edit'||['brush','arrow','icon','noteIcon'].includes(tool)));
  if(startGameMove(e,p,o))return;
  if(currentDungeon&&can&&e.button===0&&!e.shiftKey){
   if(tool==='area'||tool==='capture'){beginArea(e,p);return}
@@ -642,7 +1093,7 @@ svg.onpointerdown=async e=>{if(gesture||!state||!assets||$('dialog').open||backg
  }
 
  if(alignment&&can&&e.button===0&&!e.shiftKey){alignPoint(p);return}if(can&&currentDungeon&&e.button===0&&!e.shiftKey&&Object.hasOwn(buildLabels,tool)){beginBuild(e,p);return}
- if(can&&mode==='faction'&&tool==='place'&&e.button===0&&!e.shiftKey){placeRecord(p);return}if(e.button===0&&tool==='select'&&!e.shiftKey&&(!o||!editable(o))&&selected){clearSelection();redraw()}if(can&&tool==='select'&&o&&editable(o)&&e.altKey&&e.button===0&&['text','icon'].includes(o.kind)){e.preventDefault?.();const originals=members(o);gesture={kind:'duplicate',p,screen:[e.clientX,e.clientY],originals,clicked:o,items:[]};svg.setPointerCapture(e.pointerId);return}if(can&&tool==='select'&&o&&editable(o)&&e.target.dataset.resize){gesture={kind:'resize',o,old:clone(o),p};svg.setPointerCapture(e.pointerId);return}if(e.button===1||(e.shiftKey&&(!o||!editable(o)||tool!=='select'))||!can||tool==='select'&&!o){gesture={kind:'pan',x:e.clientX,y:e.clientY,tx,ty,o};svg.setPointerCapture(e.pointerId);return}if(tool==='select'&&o){if(!editable(o)){gesture={kind:'pan',x:e.clientX,y:e.clientY,tx,ty,o};svg.setPointerCapture(e.pointerId);return}if(e.shiftKey){if(o.kind==='hex'?picked().some(x=>x.kind!=='hex'):!['text','icon'].includes(o.kind)||picked().some(x=>!['text','icon'].includes(x.kind)))return;const m=members(o);const remove=m.filter(visible).every(x=>multi.has(x.id)||selected===x.id);if(selected)multi.add(selected);for(const x of m){if(remove)multi.delete(x.id);else multi.add(x.id)}selected=target().find(x=>multi.has(x.id)&&visible(x))?.id||null;redraw();return}if(currentDungeon)cardFocus=null;if(!multi.has(o.id)&&selected!==o.id){clearSelection();for(const x of members(o))multi.add(x.id)}selected=o.id;for(const x of members(o))multi.add(x.id);gesture={kind:'move',p,screen:[e.clientX,e.clientY],clicked:o,items:picked().flatMap(members).filter((x,i,a)=>a.indexOf(x)===i).map(x=>({o:x,old:clone(x)}))};svg.setPointerCapture(e.pointerId);render();tools();return}
+ if(can&&mode==='faction'&&tool==='place'&&e.button===0&&!e.shiftKey){placeRecord(p);return}if(e.button===0&&tool==='select'&&!e.shiftKey&&(!o||!editable(o))&&selected){clearSelection();redraw()}if(can&&tool==='select'&&o&&editable(o)&&e.altKey&&e.button===0&&['text','icon'].includes(o.kind)){e.preventDefault?.();const originals=members(o);gesture={kind:'duplicate',p,screen:[e.clientX,e.clientY],originals,clicked:o,items:[]};svg.setPointerCapture(e.pointerId);return}if(can&&tool==='select'&&o&&editable(o)&&e.target.dataset.resize){gesture={kind:'resize',o,old:clone(o),p,screen:[e.clientX,e.clientY]};svg.setPointerCapture(e.pointerId);return}if(e.button===1||(e.shiftKey&&(!o||!editable(o)||tool!=='select'))||!can||tool==='select'&&!o){gesture={kind:'pan',x:e.clientX,y:e.clientY,tx,ty,o};svg.setPointerCapture(e.pointerId);return}if(tool==='select'&&o){if(!editable(o)){gesture={kind:'pan',x:e.clientX,y:e.clientY,tx,ty,o};svg.setPointerCapture(e.pointerId);return}if(e.shiftKey){if(o.kind==='hex'?picked().some(x=>x.kind!=='hex'):!['text','icon'].includes(o.kind)||picked().some(x=>!['text','icon'].includes(x.kind)))return;const m=members(o);const remove=m.filter(visible).every(x=>multi.has(x.id)||selected===x.id);if(selected)multi.add(selected);for(const x of m){if(remove)multi.delete(x.id);else multi.add(x.id)}selected=target().find(x=>multi.has(x.id)&&visible(x))?.id||null;redraw();return}if(currentDungeon)cardFocus=null;if(!multi.has(o.id)&&selected!==o.id){clearSelection();for(const x of members(o))multi.add(x.id)}selected=o.id;for(const x of members(o))multi.add(x.id);gesture={kind:'move',p,screen:[e.clientX,e.clientY],clicked:o,items:picked().flatMap(members).filter((x,i,a)=>a.indexOf(x)===i).map(x=>({o:x,old:clone(x)}))};svg.setPointerCapture(e.pointerId);render();tools();return}
  const path=currentDungeon?dungeonChoice:choice;
  const addingIcon=tool==='icon'||tool==='noteIcon';
  const layerName=addingIcon?placementLayer(path):boardLayer({kind:tool});
@@ -656,7 +1107,7 @@ svg.onpointerdown=async e=>{if(gesture||!state||!assets||$('dialog').open||backg
  if(tool==='arrow'||tool==='brush'){
   const arrow=tool==='arrow';
   Object.assign(n,{kind:arrow?'arrow':'stroke',points:[p,p],color:arrow?arrowColor:brushColor,size:arrow?arrowSize:size});
-  target().push(n);gesture={kind:arrow?'arrow':'draw',o:n};svg.setPointerCapture(e.pointerId);render();return;
+  target().push(n);gesture={kind:arrow?'arrow':'draw',o:n,screen:[e.clientX,e.clientY]};svg.setPointerCapture(e.pointerId);render();return;
  }
  if(tool==='text'){
   const v=await ask('Подпись',[['text','Текст','textarea']]);
@@ -673,23 +1124,38 @@ svg.onpointerdown=async e=>{if(gesture||!state||!assets||$('dialog').open||backg
    if(!note||failed)return;
    n.note=note;
   }
- }else if(tool==='hex'&&editingTypes()){if(!mapTypes().some(t=>t.id===terrainChoice))return;Object.assign(n,{type:terrainChoice,w:currentDungeon?.grid?.snap?gridSettings().step:165,h:currentDungeon?.grid?.snap?gridSettings().step:140})}else return;target().push(n);clearSelection();if(tool!=='hex'){if(!playing())selected=n.id;tool='select'}render();tools();save()};
-svg.onpointermove=e=>{if(!gesture){if(tool==='stamp')moveStamp(point(e));return}const g=gesture,p=point(e);
+ }else if(tool==='hex'&&editingTypes()){if(!mapTypes().some(t=>t.id===terrainChoice))return;Object.assign(n,{type:terrainChoice,w:currentDungeon?.grid?.snap?gridSettings().step:165,h:currentDungeon?.grid?.snap?gridSettings().step:140})}else return;target().push(n);clearSelection();if(tool!=='hex'){if(!playing())selected=n.id;tool='select'}render();tools();saveObjects([n])};
+function movePointer(e){if(!gesture){if(tool==='stamp')moveStamp(point(e));return}const g=gesture,p=point(e);g.lastScreen=[e.clientX,e.clientY];
  if(g.kind==='area'){if(g.pointer===e.pointerId)moveArea(p);return}
  if(currentDungeon&&['move','pan'].includes(g.kind)&&!g.dragged){
   const [x,y]=g.screen||[g.x,g.y];
   if(Math.hypot(e.clientX-x,e.clientY-y)<5)return;
   g.dragged=true;
  }
- if(g.kind==='build'){if(e.pointerId===g.pointer)moveBuild(p);return}if(g.kind==='pan'){fitBoard=false;tx=g.tx+e.clientX-g.x;ty=g.ty+e.clientY-g.y;transform()}else if(g.kind==='arrow'){g.o.points[1]=p;render()}else if(g.kind==='draw'){g.o.points.push(p);render()}else if(g.kind==='resize'){const initial=Math.max(Math.abs(g.p[0]-g.old.x),Math.abs(g.p[1]-g.old.y),1);const now=Math.max(Math.abs(p[0]-g.old.x),Math.abs(p[1]-g.old.y));g.o.size=Math.max(1,Math.round(g.old.size*now/initial));render()}else{if(g.kind==='duplicate'&&!g.items.length){if(Math.hypot(e.clientX-g.screen[0],e.clientY-g.screen[1])<4)return;const copies=duplicateObjects(g.originals);target().push(...copies);clearSelection();for(const n of copies)multi.add(n.id);selected=copies[g.originals.indexOf(g.clicked)]?.id||copies[0].id;g.items=copies.map(o=>({o,old:clone(o)}));}let dx=p[0]-g.p[0],dy=p[1]-g.p[1];
+ if(g.kind==='build'){if(e.pointerId===g.pointer)moveBuild(p);return}if(g.kind==='pan'){fitBoard=false;tx=g.tx+e.clientX-g.x;ty=g.ty+e.clientY-g.y;transform()}else if(g.kind==='arrow'){g.o.points[1]=p;requestRender(g)}else if(g.kind==='draw'){g.o.points.push(p);requestRender(g)}else if(g.kind==='resize'){const initial=Math.max(Math.abs(g.p[0]-g.old.x),Math.abs(g.p[1]-g.old.y),1);const now=Math.max(Math.abs(p[0]-g.old.x),Math.abs(p[1]-g.old.y));g.o.size=Math.max(1,Math.round(g.old.size*now/initial));requestRender(g)}else{if(g.kind==='duplicate'&&!g.items.length){if(Math.hypot(e.clientX-g.screen[0],e.clientY-g.screen[1])<4)return;const copies=duplicateObjects(g.originals);target().push(...copies);clearSelection();for(const n of copies)multi.add(n.id);selected=copies[g.originals.indexOf(g.clicked)]?.id||copies[0].id;g.items=copies.map(o=>({o,old:clone(o)}));}let dx=p[0]-g.p[0],dy=p[1]-g.p[1];
  if(currentDungeon?.grid?.snap&&g.clicked.kind!=='stroke'){
   const anchor=g.items.find(i=>i.o===g.clicked)?.old||g.items[0].old;
   const [x,y]=snapPosition([anchor.x+dx,anchor.y+dy]);dx=x-anchor.x;dy=y-anchor.y;
  }
- for(const {o,old} of g.items){o.x=old.x+dx;o.y=old.y+dy;if(o.points)o.points=old.points.map(([x,y])=>[x+dx,y+dy])}render()}};
+ for(const {o,old} of g.items){o.x=old.x+dx;o.y=old.y+dy;if(o.points)o.points=old.points.map(([x,y])=>[x+dx,y+dy])}requestRender(g)}};
+svg.onpointermove=e=>{
+ const samples=gesture?.kind==='draw'&&e.getCoalescedEvents?.();
+ if(samples?.length){
+  for(const sample of samples)movePointer(sample);
+  const last=samples.at(-1);
+  if(last.clientX===e.clientX&&last.clientY===e.clientY)return;
+ }
+ movePointer(e);
+};
 svg.onpointerup=e=>{if(!gesture)return;
  if(gesture.kind==='area'){if(gesture.pointer===e.pointerId)finishArea(point(e));return}
- if(gesture.kind==='build'){if(gesture.pointer===e.pointerId){moveBuild(point(e));finishBuild()}return}const g=gesture;gesture=null;if(g.kind==='pan'){if(!g.dragged&&(!currentDungeon||tool==='select'&&e.button===0&&!e.shiftKey)&&Math.hypot(e.clientX-g.x,e.clientY-g.y)<5){mapTooltip(g.o,point(e),e)}}else {if(g.kind==='arrow'){g.o.points[1]=point(e);if(Math.hypot(...g.o.points[1].map((v,i)=>v-g.o.points[0][i]))<1)target().splice(target().indexOf(g.o),1);save();redraw();return}if(g.kind==='duplicate'){if(g.items.length){save();redraw()}return}save();
+ if(gesture.kind==='build'){if(gesture.pointer===e.pointerId){moveBuild(point(e));finishBuild()}return}
+ const g=gesture;
+ const [x,y]=g.lastScreen||g.screen||[g.x,g.y];
+ if(x!==e.clientX||y!==e.clientY)movePointer(e);
+ gesture=null;if(g.kind==='pan'){if(!g.dragged&&(!currentDungeon||tool==='select'&&e.button===0&&!e.shiftKey)&&Math.hypot(e.clientX-g.x,e.clientY-g.y)<5){mapTooltip(g.o,point(e),e)}}else {if(g.kind==='arrow'){g.o.points[1]=point(e);if(Math.hypot(...g.o.points[1].map((v,i)=>v-g.o.points[0][i]))<1)target().splice(target().indexOf(g.o),1);else saveObjects([g.o]);redraw();return}
+ if(g.kind==='duplicate'){if(g.items.length){saveObjects(g.items.map(item=>item.o));redraw()}return}
+ saveObjects(g.items?g.items.map(item=>item.o):[g.o]);
  if(currentDungeon&&g.kind==='move'&&!g.dragged&&Math.hypot(e.clientX-g.screen[0],e.clientY-g.screen[1])<5){
   if(dungeonCard(g.clicked,point(e),e))return;
  }
@@ -697,6 +1163,7 @@ svg.onpointerup=e=>{if(!gesture)return;
  if(g.kind==='resize')tools();if(g.kind==='move'&&mode==='exp'&&Math.hypot(...point(e).map((v,i)=>(v-g.p[i])*zoom))<5&&descriptionIcon(g.clicked)){mapTooltip(g.clicked,point(e),e);return}if(g.kind==='move'&&g.clicked?.kind==='text'&&Math.hypot(...point(e).map((v,i)=>(v-g.p[i])*zoom))<5){const now=Date.now();if(lastTextClick?.id===g.clicked.id&&now-lastTextClick.time<350){lastTextClick=null;editText(g.clicked)}else lastTextClick={id:g.clicked.id,time:now}}else lastTextClick=null}};svg.onpointercancel=e=>{if(gesture?.kind==='area'){gesture=null;drawFloor();return}if(gesture?.kind==='build'){if(gesture.pointer===e.pointerId)finishBuild(true);return}const g=gesture;gesture=null;if(g?.kind==='arrow'){const a=target();a.splice(a.indexOf(g.o),1);redraw()}else if(g?.kind==='duplicate'){const ids=new Set(g.items.map(x=>x.o.id));const a=target();for(let i=a.length-1;i>=0;i--)if(ids.has(a[i].id))a.splice(i,1);clearSelection();redraw()}else if(g&&g.kind!=='pan')save()};
 document.querySelectorAll('[data-mode]').forEach(b=>b.onclick=async()=>{if(!state||!assets||pending||gesture)return;if(edits.length){await flushDungeon();if(edits.length||gesture)return}if(mode===b.dataset.mode&&!history){panelCollapsed=false;syncPanel();return}undoStack=[];redoStack=[];if(failed&&currentDungeon)return;
  const wasDungeon=mode==='dungeon';mode=b.dataset.mode;resetPanels();
+ if(mode==='dungeon')preloadDungeonAssets();
  if(wasDungeon||mode==='dungeon'){selectDungeon();refreshLayerMenu()}
  panelCollapsed=false;history=null;dungeonMode='play';tool='select';clearSelection();$('tip').hidden=true;document.querySelectorAll('[data-mode]').forEach(x=>{x.classList.toggle('active',x===b);x.setAttribute('aria-pressed',String(x===b))});render();tools()});$('fit').onclick=fit;
 svg.addEventListener('pointerdown',()=>queueMicrotask(updateHistoryButtons));svg.addEventListener('pointerup',()=>queueMicrotask(updateHistoryButtons));svg.addEventListener('pointercancel',()=>queueMicrotask(updateHistoryButtons));$('dialog').addEventListener('close',updateHistoryButtons);
@@ -715,8 +1182,16 @@ function openFloating(key,title){if(floating.has(key)){floating.get(key).box.sty
  box.addEventListener('pointerdown',()=>box.style.zIndex=++floatingZ);let drag=null;head.onpointerdown=e=>{if(e.button!==0||e.target.closest('button'))return;e.preventDefault();drag={x:e.clientX,y:e.clientY,l:box.offsetLeft,t:box.offsetTop};head.setPointerCapture(e.pointerId)};head.onpointermove=e=>{if(!drag)return;box.style.left=drag.l+e.clientX-drag.x+'px';box.style.top=drag.t+e.clientY-drag.y+'px';clampFloating(box)};head.onpointerup=head.onpointercancel=()=>drag=null;const observer=new ResizeObserver(()=>clampFloating(box));observer.observe(box);observer.observe(host);clampFloating(box);refresh()}
 function syncFloating(){for(const f of floating.values())f.refresh()}
 
-function syncBackground(){if(!state||!assets)return;const d=mode==='dungeon'?activeDungeon():null,key=mode==='dungeon'?(d?'dungeon:'+d.id+':'+d.image:'empty'):'world';if(key===backgroundKey)return;backgroundKey=key;floorImage=null;const bg=$('background');bg.removeAttribute('href');$('map-notice').hidden=true;if(key==='empty'){backgroundLoading=false;W=1000;H=700;fit();return}if(d&&!d.image){backgroundLoading=false;W=d.width;H=d.height;fit();return}
- backgroundLoading=true;const img=new Image();img.onload=()=>{if(backgroundKey!==key)return;backgroundLoading=false;if(d){W=d.width;H=d.height;floorImage=img}else{W=img.naturalWidth;H=img.naturalHeight;bg.setAttribute('href',img.src)}bg.setAttribute('width',W);bg.setAttribute('height',H);fit()};img.onerror=()=>{if(backgroundKey!==key)return;backgroundLoading=false;$('map-notice').textContent=d?'Не удалось загрузить изображение подземелья.':'Карта не найдена. Загрузите map_assets/map.png';$('map-notice').hidden=false};img.src=d?B+'/api/dungeon-image/'+d.image:B+'/assets/map.png'}
+let loadingImage=null;
+function syncBackground(){if(!state||!assets)return;const d=mode==='dungeon'?activeDungeon():null,key=mode==='dungeon'?(d?'dungeon:'+d.id+':'+d.image:'empty'):'world';if(key===backgroundKey)return;backgroundKey=key;
+ if(loadingImage){loadingImage.onload=loadingImage.onerror=null;loadingImage.removeAttribute('src');loadingImage=null}
+ floorImage=null;const bg=$('background');bg.removeAttribute('href');$('map-notice').hidden=true;if(key==='empty'){backgroundLoading=false;W=1000;H=700;fit();return}if(d&&!d.image){backgroundLoading=false;W=d.width;H=d.height;fit();return}
+ backgroundLoading=true;const img=loadingImage=new Image();
+ function finish(){
+  img.onload=img.onerror=null;
+  loadingImage=null;backgroundLoading=false;
+ }
+ img.onload=()=>{finish();if(d){W=d.width;H=d.height;floorImage=img}else{W=img.naturalWidth;H=img.naturalHeight;bg.setAttribute('href',img.src)}bg.setAttribute('width',W);bg.setAttribute('height',H);fit()};img.onerror=()=>{finish();$('map-notice').textContent=d?'Не удалось загрузить изображение подземелья.':'Карта не найдена. Загрузите map_assets/map.png';$('map-notice').hidden=false};img.src=d?B+'/api/dungeon-image/'+d.image:url('map.png')}
 function dungeonControls(){const p=sectionBox('Подземелья');const d=activeDungeon();if(!d){button('Создать подземелье',()=>dungeonDialog(),p);listDrafts(node('div',p));const search=field('Поиск подземелья','search',dungeonSearch,()=>{},p);search.placeholder='Название';const list=node('div',p,'faction-list');function update(){list.replaceChildren();const all=dungeonList,q=dungeonSearch.trim().toLocaleLowerCase();const found=all.filter(item=>item.name.toLocaleLowerCase().includes(q));if(!found.length)node('p',list,'muted',all.length?'Ничего не найдено.':'Подземелий пока нет.');for(const item of found){const b=button('',()=>openDungeon(item.id),list);b.className='dungeon-item';node('strong',b,'',item.name);}}search.oninput=()=>{dungeonSearch=search.value;update()};update();return false}button('Все подземелья',async()=>{if(pending||failed)return;if(edits.length){await flushDungeon();if(edits.length||gesture)return}selectDungeon();redraw()},$('context'));node('strong',$('context'),'dungeon-name',d.name);if(playing())node('p',p,'muted','Строительство заблокировано. Перетащите монстра или нажмите на дверь, объект или комнату.');if(d.grid&&dungeonMode==='play')node('small',p,'muted','1 клетка = '+gridSettings().scale+(gridSettings().unit==='m'?' м':' фут.'));
  node('div',p,'dungeon-usage').id='dungeon-usage';updateDungeonUsage();
  if(d.description){
@@ -734,7 +1209,7 @@ function showDeletedDungeon(){
 async function dungeonDialog(existing){
  if(pending||failed)return;
  let description;
- try{description=await fullDescription(existing?.description)}catch(e){status(e.message,'error');return}
+ try{await loadDungeonAssets();description=await fullDescription(existing?.description)}catch(e){status(e.message,'error');return}
  if(existing&&existing!==currentDungeon||$('dialog').open)return;
  const d=$('dialog'),f=$('form'),fields=$('fields');dialogButtons('Отмена',existing?'Сохранить':'Создать подземелье');$('title').textContent=existing?'Изменить подземелье':'Создать подземелье';d.classList.remove('faction-dialog');d.classList.add('wide');fields.replaceChildren();const name=field('Название','text',existing?.name??'',()=>{},fields);name.required=true;const l=node('label',fields,'','Описание');const desc=node('textarea',l,'rich-input');desc.value=description;limitText(desc,100000);richToolbar(desc,l);const file=field(existing?'Загрузить другое изображение':'Загрузить изображение','file','',()=>{},fields);file.accept='image/png,image/jpeg';file.required=!existing;if(existing)file.disabled=!canChangeLayer('background');
  let source,columns,rows;
@@ -775,7 +1250,25 @@ async function dungeonDialog(existing){
  if(!existing)image.grid={...defaultGrid,step:Math.max(50,Math.ceil(Math.max(data.width,data.height)/200))};
  }if(!image)throw Error('Выберите изображение');const item={...(existing||{id:id(),objects:[],types:[],geometry:[],rooms:[]}),...image,name:name.value.trim(),description:desc.value};if(existing)currentDungeon=item;else selectDungeon(item);dungeonMode='edit';tool='select';clearSelection();d.close();if(!existing||file.files.length){undoStack=[];redoStack=[];save(false)}else save();redraw()}catch(err){msg.textContent=err.message}finally{uploading=false;submit.disabled=false;$('cancel').disabled=false}};d.showModal()}
 
-(async()=>{try{setupWorkspace();const r=await fetch(B+'/api/state');if(!r.ok)throw Error('Ошибка загрузки');({body:state,rev}=await r.json());baseline=clone(state);assets=await (await fetch(B+'/api/assets')).json();for(const [i,p] of assets.fonts.entries()){const f=new FontFace(fontId(p),`url(${JSON.stringify(url(p))})`);document.fonts.add(f);f.load().then(()=>{if(state)render()}).catch(()=>{})}render();tools();status('Все изменения сохранены','ok');
+(async()=>{try{
+ setupWorkspace();
  const key=new URLSearchParams(location.search).get('dungeon');
- if(key){document.querySelector('[data-mode="dungeon"]').click();await openDungeon(key)}else connect()
+ const [data,entries]=await Promise.all([readState(),mapJSON('assets?section=world')]);
+ assets={icons:[],dungeons:[],fonts:[],versions:Object.create(null)};
+ addAssets(entries);
+ for(const path of assets.fonts){
+  const name=fontId(path),face=new FontFace(name,`url(${JSON.stringify(url(path))})`);
+  mapFonts.set(name,face);document.fonts.add(face);
+ }
+ await prepareFonts(data.body.objects);
+ ({body:state,rev}=data);baseline=clone(state);
+ status('Все изменения сохранены','ok');
+ if(navigator.locks)navigator.locks.request(worldKey,()=>new Promise(()=>{}));
+ listWorldDrafts().catch(()=>{});
+ if(key){
+  document.querySelector('[data-mode="dungeon"]').click();
+  await openDungeon(key);
+ }else{
+  render();tools();connect();
+ }
  }catch(e){status(e.message,'error');connection('Нет соединения','error')}})();

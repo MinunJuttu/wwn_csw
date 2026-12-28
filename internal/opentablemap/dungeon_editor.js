@@ -27,10 +27,18 @@ function snapPosition(point){
 }
 
 // Canvas and SVG share logical map coordinates and a single viewport transform.
+let floorFrame=0;
 function drawFloor(){
+ if(!floorFrame)floorFrame=requestAnimationFrame(paintFloor);
+}
+function paintFloor(){
+ floorFrame=0;
  const canvas=$('floor');
  canvas.hidden=!currentDungeon||backgroundLoading;
- if(canvas.hidden)return;
+ if(canvas.hidden){
+  if(!currentDungeon&&canvas.width)canvas.width=0;
+  return;
+ }
  const w=svg.clientWidth,h=svg.clientHeight,ratio=Math.min(2,devicePixelRatio);
  if(!w||!h)return;
  if(canvas.width!==Math.round(w*ratio))canvas.width=Math.round(w*ratio);
@@ -56,7 +64,8 @@ function drawFloor(){
   }
  }
  for(const wall of currentDungeon.geometry||[]){
-  if(wall.kind!=='wall'||wall.axis||Math.max(wall.x,wall.x2)<l||Math.min(wall.x,wall.x2)>r||Math.max(wall.y,wall.y2)<t||Math.min(wall.y,wall.y2)>b)continue;
+  const pad=(wall.thickness||4)/2;
+  if(wall.kind!=='wall'||wall.axis||Math.max(wall.x,wall.x2)+pad<l||Math.min(wall.x,wall.x2)-pad>r||Math.max(wall.y,wall.y2)+pad<t||Math.min(wall.y,wall.y2)-pad>b)continue;
   c.strokeStyle='#302b26';c.lineWidth=wall.thickness||4;
   c.beginPath();c.moveTo(wall.x,wall.y);c.lineTo(wall.x2,wall.y2);c.stroke();
  }
@@ -156,17 +165,16 @@ function setupEditor(){
 let draftDB,draftKey,saveTimer,flight=null,retryDelay=2000;
 const unsentTexts=new Set();
 let edits=[],diskQueue=Promise.resolve(),storageFailed=false;
-function localDrafts(){
- if(!draftDB)draftDB=new Promise((resolve,reject)=>{
-  const req=indexedDB.open('opentablemap-dungeons',1);
+function openDraftDB(name){
+ return new Promise((resolve,reject)=>{
+  const req=indexedDB.open(name,1);
   req.onupgradeneeded=()=>req.result.createObjectStore('drafts',{keyPath:'key'});
   req.onsuccess=()=>resolve(req.result);
   req.onerror=()=>reject(req.error);
  });
- return draftDB;
 }
-async function draftOperation(fn){
- const db=await localDrafts();
+async function draftOperation(fn,database){
+ const db=await (database??(draftDB??=openDraftDB('opentablemap-dungeons')));
  return new Promise((resolve,reject)=>{
   const tx=db.transaction('drafts','readwrite');
   const req=fn(tx.objectStore('drafts'));
@@ -203,21 +211,18 @@ function scheduleUpload(delay){
  clearTimeout(saveTimer);
  saveTimer=setTimeout(flushDungeon,delay);
 }
-function saveDungeon(record){
+function saveDungeon(record,items){
  if(failed)return;
- const changes=dungeonChanges();
+ const changes=dungeonChanges(items);
  if(!changes.length)return;
+ const patch=items?objectChanges(dungeonBase,items):null;
  if(record){
-  const changeset=clone(diff(dungeonBase,currentDungeon));
+  const changeset=clone(patch??diff(dungeonBase,currentDungeon));
   changeset.play=playing();
-  undoStack.push(changeset);redoStack=[];
-  // Include detached description strings in the per-action memory estimate.
-  changeset.bytes=2*(JSON.stringify(changeset).length+changes.reduce((n,c)=>n+(c.text?.length||0),0));
-  let bytes=undoStack.reduce((n,action)=>n+action.bytes,0);
-  while(undoStack.length>50||bytes>12*1024*1024)bytes-=undoStack.shift().bytes;
+  pushAction(undoStack,changeset);redoStack=[];
  }
  for(const c of changes)if(c.text!==undefined)unsentTexts.add(descriptionRef(c));
- dungeonBase=clone(currentDungeon);edits.push(changes);
+ dungeonBase=patch?apply(dungeonBase,patch):clone(currentDungeon);edits.push(changes);
  status('Несохранённые изменения','busy');
  persistDraft();
  if(!dungeonRev||!record&&changes.some(c=>c.kind==='meta'))return flushDungeon();
@@ -264,11 +269,14 @@ window.addEventListener('online',()=>{if(edits.length)flushDungeon()});
 window.addEventListener('beforeunload',event=>{
  if(storageFailed&&edits.length){event.preventDefault();event.returnValue=true}
 });
-function applyDraft(d,changes){
+function applyDraft(d,changes,local=true){
  for(const change of changes){
   const {kind,body,id:key,text}=change;
-  if(text!==undefined){descriptions.set(descriptionRef(change),text);unsentTexts.add(descriptionRef(change))}
-  if(kind==='meta'){Object.assign(d,body);continue}
+  if(local&&text!==undefined){descriptions.set(descriptionRef(change),text);unsentTexts.add(descriptionRef(change))}
+  if(kind==='meta'){
+   if(!local)for(const k of Object.keys(d))if(!['objects','types','rooms','geometry'].includes(k))delete d[k];
+   Object.assign(d,body);continue;
+  }
   const items=d[kind],index=items.findIndex(o=>o.id===key);
   if(index<0){if(body)items.push(body)}
   else if(body)items[index]=body;
@@ -282,6 +290,7 @@ async function resumeDraft(key){
   const draft=await draftOperation(store=>store.get(key));
   if(!draft){tools();return}
   const data=draft.rev?await mapJSON('dungeons?id='+encodeURIComponent(draft.id)):{rev:0,body:{id:draft.id,objects:[],types:[],geometry:[],rooms:[]}};
+  await loadDungeonAssets();
   selectDungeon(data.body,draft.rev,data.bytes);
   draftKey=key;edits=[draft.changes];
   applyDraft(currentDungeon,clone(draft.changes));dungeonBase=clone(currentDungeon);

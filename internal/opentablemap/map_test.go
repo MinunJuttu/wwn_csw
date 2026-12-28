@@ -367,3 +367,76 @@ func TestBlankBoard(t *testing.T) {
 		}
 	}
 }
+
+func TestConcurrentWorldWrites(t *testing.T) {
+	t.Setenv("OPENTABLEMAP_PASSWORD", "test-pass")
+	t.Setenv("OPENTABLEMAP_DUNGEON_DIR", t.TempDir())
+	mux := http.NewServeMux()
+	if err := Register(mux, testDB(t)); err != nil {
+		t.Fatal(err)
+	}
+	request := func(method, payload string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, "/opentablemap/api/state", strings.NewReader(payload))
+		r.SetBasicAuth("map", "test-pass")
+		r.Header.Set("X-Map-Write", "1")
+		r.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		return w
+	}
+
+	for _, payload := range []string{`{"body":{}}`, `{"rev":null,"body":{}}`} {
+		if w := request("PUT", payload); w.Code != http.StatusBadRequest {
+			t.Fatalf("missing revision: %d", w.Code)
+		}
+	}
+
+	// Both editors start from revision zero. Either may win, but only one may commit.
+	start := make(chan struct{})
+	type result struct {
+		id       string
+		response *httptest.ResponseRecorder
+	}
+	results := make(chan result, 2)
+	for _, id := range []string{"a", "b"} {
+		go func() {
+			<-start
+			payload := fmt.Sprintf(`{"rev":0,"body":{"objects":[{"id":%q}]}}`, id)
+			results <- result{id, request("PUT", payload)}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first.response.Code == http.StatusConflict {
+		first, second = second, first
+	}
+	if first.response.Code != http.StatusOK || second.response.Code != http.StatusConflict {
+		t.Fatalf("expected one success and one conflict, got %d and %d", first.response.Code, second.response.Code)
+	}
+	checkWorld := func(rev int, ids ...string) {
+		t.Helper()
+		w := request("GET", "")
+		var world struct {
+			Rev  int
+			Body struct{ Objects []struct{ ID string } }
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &world) != nil || world.Rev != rev || len(world.Body.Objects) != len(ids) {
+			t.Fatalf("unexpected world: %s", w.Body)
+		}
+		for i, id := range ids {
+			if world.Body.Objects[i].ID != id {
+				t.Fatalf("expected object %s at %d: %s", id, i, w.Body)
+			}
+		}
+	}
+	checkWorld(1, first.id)
+	// The second editor retries on top of the committed state.
+	merged := fmt.Sprintf(`{"rev":1,"body":{"objects":[{"id":%q},{"id":%q}]}}`, first.id, second.id)
+	if w := request("PUT", merged); w.Code != http.StatusOK {
+		t.Fatalf("retry: %d %s", w.Code, w.Body)
+	}
+	if w := request("PUT", merged); w.Code != http.StatusConflict {
+		t.Fatalf("replayed write: %d", w.Code)
+	}
+	checkWorld(2, first.id, second.id)
+}

@@ -18,6 +18,9 @@ import (
 //go:embed schema.sql
 var schema string
 
+//go:embed migrations/001_drop_sessions_token_hash.sql
+var dropSessionTokenIndex string
+
 // Open открывает базу данных SQLite.
 // Если файла базы ещё нет, SQLite создаст его автоматически.
 func Open(path string) (*sql.DB, error) {
@@ -66,6 +69,12 @@ func Open(path string) (*sql.DB, error) {
 	if _, err := db.Exec(schema); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("initialize database schema: %w", err)
+	}
+
+	// Повторный запуск безопасен и для старой схемы, и для новой базы.
+	if _, err := db.Exec(dropSessionTokenIndex); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("migrate session index: %w", err)
 	}
 
 	return db, nil
