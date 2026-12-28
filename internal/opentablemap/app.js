@@ -397,16 +397,19 @@ async function checkRevisions(snapshot){
     if(source!==stream||busy()||data.rev<=dungeonRev){scheduleCheck();return}
     currentDungeon=data.body;dungeonBase=clone(data.body);dungeonRev=data.rev;dungeonBytes=data.bytes;closeMapTip();
     undoStack=[];redoStack=[];redrawRemote();
-   }else if(!dungeonId&&catalogRev!==v.catalog){
-    const list=await mapJSON('dungeons');
-    if(source!==stream||busy()){scheduleCheck();return}
-    dungeonList=list;catalogRev=v.catalog;redrawRemote(tools);
    }
   }else if(v.world>rev||needsRefresh){
    const data=needsRefresh?await readState():await readState(rev,baseline);
    if(source!==stream||busy()||data.rev<rev){scheduleCheck();return}
    state=data.body;baseline=clone(state);rev=data.rev;needsRefresh=false;redrawRemote();
    status('Все изменения сохранены','ok');
+  }
+  if(!dungeonId&&catalogRev!==v.catalog){
+   const list=await mapJSON('dungeons');
+   if(source!==stream||busy()){scheduleCheck();return}
+   dungeonList=list;catalogRev=v.catalog;
+   if(mode==='dungeon')redrawRemote(tools);
+   else if($('tip').querySelector('.dungeon-link'))closeMapTip();
   }
   // HTTP errors (e.g. 502 during a restart) can stop native retries.
   if(source.readyState===EventSource.CLOSED)connect();
@@ -799,7 +802,14 @@ function dialogButtons(cancel='Отмена',submit='Сохранить'){
 }
 
 
-function ask(title,fields){return new Promise(resolve=>{const d=$('dialog'),f=$('form');dialogButtons();$('title').textContent=title;d.classList.remove('faction-dialog');d.classList.toggle('wide',fields.some(f=>f[2]==='rich'));$('fields').replaceChildren();for(const [key,label,type,value] of fields){const l=document.createElement('label');l.textContent=label;const i=document.createElement(['textarea','rich'].includes(type)?'textarea':'input');if(!['textarea','rich'].includes(type))i.type=type;i.name=key;i.value=value??'';if(currentDungeon&&['textarea','rich'].includes(type))limitText(i,key==='description'?20000:key==='text'&&fields.some(f=>f[0]==='number')?50000:100000);i.required=key==='name';if(type==='number'){i.min=0;i.step='any'}l.append(i);if(type==='rich') {i.className='rich-input';richToolbar(i,l)}$('fields').append(l)}f.onsubmit=e=>{e.preventDefault();const v=Object.fromEntries(new FormData(f));d.close();resolve(v)};$('cancel').onclick=()=>{d.close();resolve(null)};d.oncancel=()=>resolve(null);d.showModal()})}
+function ask(title,fields){return new Promise(resolve=>{const d=$('dialog'),f=$('form');dialogButtons();$('title').textContent=title;d.classList.remove('faction-dialog');d.classList.toggle('wide',fields.some(f=>f[2]==='rich'));$('fields').replaceChildren();for(const [key,label,type,value,options] of fields){
+ if(type==='select'){
+  const input=select(label,options,()=>{},$('fields'));
+  input.name=key;input.value=value||'';
+  if(input.selectedIndex<0)input.selectedIndex=0;
+  continue;
+ }
+ const l=document.createElement('label');l.textContent=label;const i=document.createElement(['textarea','rich'].includes(type)?'textarea':'input');if(!['textarea','rich'].includes(type))i.type=type;i.name=key;i.value=value??'';if(currentDungeon&&['textarea','rich'].includes(type))limitText(i,key==='description'?20000:key==='text'&&fields.some(f=>f[0]==='number')?50000:100000);i.required=key==='name';if(type==='number'){i.min=0;i.step='any'}l.append(i);if(type==='rich') {i.className='rich-input';richToolbar(i,l)}$('fields').append(l)}f.onsubmit=e=>{e.preventDefault();const v=Object.fromEntries(new FormData(f));d.close();resolve(v)};$('cancel').onclick=()=>{d.close();resolve(null)};d.oncancel=()=>resolve(null);d.showModal()})}
 const terrainFields=[['name','Название','text'],['description','Описание','textarea'],['guide','Сложность проводника','number'],['forage','Сложность фуражировки','number'],['full','Полное время (ч)','number'],['half','Половина времени (ч)','number']];
 const encounterKinds=[['random','Случайная встреча','Случайные встречи',8],['special','Особая встреча','Особые встречи',6],['weather','Погода','Погода',6]];
 const tableSize=k=>encounterKinds.find(x=>x[0]===k)[3];
@@ -1059,10 +1069,25 @@ function buildTools(){
 }
 function descriptionIcon(o,list=objects()){if(currentDungeon&&hiddenLayers.has('notes'))return null;if(!o||!['icon','text'].includes(o.kind))return null;if(o.kind==='icon'&&o.note)return o;if(o.groupId)return list.find(x=>x.kind==='icon'&&x.groupId===o.groupId&&x.note&&visible(x))||null;return null}
 async function editDescription(){const a=picked();if(!a.length){alert('Вам нужно выделить объект для создания описания');return}const all=[...new Set(a.flatMap(members))];const active=all.find(o=>o.id===selected);const icon=(currentDungeon&&monster(active)?active:null)||descriptionIcon(active,all)||(active?.kind==='icon'?active:all.find(o=>o.kind==='icon'&&o.groupId===active?.groupId)||all.find(o=>o.kind==='icon'));if(!icon){alert('Выделите иконку или группу с иконкой');return}if(all.some(o=>o.id!==icon.id&&(!icon.groupId||o.groupId!==icon.groupId))){alert('Выделите одну иконку или одну группу');return}let description;
- try{description=await fullDescription(icon.note?.description)}catch(e){status(e.message,'error');return}
+ try{
+  description=await fullDescription(icon.note?.description);
+  if(!currentDungeon&&catalogRev<0)dungeonList=await mapJSON('dungeons');
+ }catch(e){status(e.message,'error');return}
  if(!objects().includes(icon)||$('dialog').open)return;
  if(currentDungeon&&monster(icon))return editMonster(icon,description);
- const v=await ask('Описание объекта',[['name','Название','text',icon.note?.name],...(currentDungeon?[['summary','Краткое описание','textarea',icon.note?.summary]]:[]),['description','Описание','rich',description]]);if(v){icon.note={...icon.note,...v};save();redraw()}}
+ const fields=[['name','Название','text',icon.note?.name]];
+ if(currentDungeon)fields.push(['summary','Краткое описание','textarea',icon.note?.summary]);
+ else{
+  const options=[['','Без подземелья'],...dungeonList.map(d=>[d.id,d.name])];
+  fields.push(['dungeonId','Подземелье','select',icon.note?.dungeonId,options]);
+ }
+ fields.push(['description','Описание','rich',description]);
+ const v=await ask('Описание объекта',fields);
+ if(!v)return;
+ icon.note={...icon.note,...v};
+ if(!icon.note.dungeonId)delete icon.note.dungeonId;
+ save();redraw();
+}
 function closeMapTip(){$('tip').hidden=true}
 function startMapTip(title){const tip=$('tip');tip.replaceChildren();const head=node('div',tip,'map-tip-heading');node('strong',head,'terrain-title',title);const close=button('×',closeMapTip,head);close.className='map-tip-close';close.title='Закрыть (Esc)';close.setAttribute('aria-label','Закрыть подсказку');return tip}
 document.addEventListener('keydown',e=>{if(e.key==='Escape'&&!$('tip').hidden)closeMapTip()});
@@ -1077,6 +1102,12 @@ function mapTooltip(o,p,e){
   const tip=startMapTip(data?(data.record.name||'Без названия'):icon.note.name);
   if(data)recordTip(linked.link,data,tip);
   if(icon){if(data)node('strong',tip,'field-label',icon.note.name);showDescription(node('div',tip,'rich-output object-description'),icon.note.description,e)}
+  const key=icon?.note.dungeonId;
+  if(key&&dungeonList.some(d=>d.id===key)){
+   button('Перейти к подземелью',()=>{
+    window.open(location.pathname+'?dungeon='+encodeURIComponent(key),'_blank','noopener');
+   },tip).className='primary dungeon-link';
+  }
   positionTip(e);return;
  }
 }const h=o?.kind==='hex'?o:hexAt(p);if(h)tooltip(h,e)}
